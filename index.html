@@ -4095,7 +4095,7 @@
           const data = autoPalCtx.getImageData(0, 0, 8, 8).data;
           if (state.meterPoint) {
             // Spot metering around the tapped point (3x3 patch on 8x8 canvas)
-            const sx = (state.mode === 'camera' && state.mirror) ? (1.0 - state.meterPoint.nx) : state.meterPoint.nx;
+            const sx = (state.mode === 'camera' && state.mirror && !window.__noMir) ? (1.0 - state.meterPoint.nx) : state.meterPoint.nx;
             const sy = state.meterPoint.ny;
             const cx = Math.max(0, Math.min(7, Math.floor(sx * 8)));
             const cy = Math.max(0, Math.min(7, Math.floor(sy * 8)));
@@ -4785,6 +4785,9 @@
           ch = Math.round(ch * 0.735);
         }
       }
+      if ((state.mode === 'review' || state.mode === 'image') && !state.isEditingCompletedStrip) {
+        cw = Math.round(cw * 1.5); ch = Math.round(ch * 1.5);
+      }
       if (glCanvas.width !== cw || glCanvas.height !== ch) {
         glCanvas.width = cw;
         glCanvas.height = ch;
@@ -4879,7 +4882,7 @@
         gl.uniform1f(L.u_zoom, effZoom);
         if (L.u_pan) gl.uniform2f(L.u_pan, effPanX, effPanY);
         gl.uniform2f(L.u_srcAspectScale, scaleX, scaleY);
-        gl.uniform1f(L.u_mirror, (state.mode === 'camera' && state.mirror) ? 1.0 : 0.0);
+        gl.uniform1f(L.u_mirror, (state.mode === 'camera' && state.mirror && !window.__noMir) ? 1.0 : 0.0);
         gl.uniform1f(L.u_compare, state.comparing ? 1.0 : 0.0);
         let effShadowLift = (state.shadowLift - 50) / 50.0;
         if (getEffectiveShadowAuto()) {
@@ -4984,6 +4987,7 @@
         const visH = Math.max(1, srcDim.h * Math.max(0.1, 1 - c.top - c.bottom));
         label = formatRatioLabel(visW, visH);
       }
+      if (window.__swapLabel) label = window.__swapLabel(label);
       if (label !== _lastRatioLabelText) {
         lblEl.textContent = label;
         _lastRatioLabelText = label;
@@ -5013,7 +5017,7 @@
       const z = Math.max(state.zoom, 0.05);
       const maxPanX = Math.max(0.0, (1.0 - sx / z) * 0.5);
       const maxPanY = Math.max(0.0, (1.0 - sy / z) * 0.5);
-      const signX = (state.mode === 'camera' && state.mirror) ? -1 : 1;
+      const signX = (state.mode === 'camera' && state.mirror && !window.__noMir) ? -1 : 1;
       state.panX = Math.max(-maxPanX, Math.min(maxPanX, (state.panX || 0) - (dxPx / r.width) * (sx / z) * signX));
       state.panY = Math.max(-maxPanY, Math.min(maxPanY, (state.panY || 0) - (dyPx / r.height) * (sy / z)));
     }
@@ -5123,6 +5127,7 @@
     function applyCameraFocusAt(nx, ny) {
       if (state.mode !== 'camera' || !state.stream) return;
       try {
+        if (window.__toVideoPoint) { const q = window.__toVideoPoint(nx, ny); nx = q.x; ny = q.y; }
         const track = state.stream.getVideoTracks()[0];
         if (!track || typeof track.getCapabilities !== 'function' || typeof track.applyConstraints !== 'function') return;
         const caps = track.getCapabilities() || {};
@@ -5305,29 +5310,15 @@
     let centerDrag = null;
 
     function toggleCenterTapMode() {
-      const next = (state.tapMode === 'focus') ? 'meter' : 'focus';
-      state.tapMode = next;
-      savedStore.tapMode = next;
-      persistSavedStore();
-      const pt = state.meterPoint || state.focusPoint || { nx: 0.5, ny: 0.5 };
-      if (next === 'focus') {
-        state.focusPoint = { ...pt };
-        state.meterPoint = null;
-        if (state._autoBeforeMeter !== null) {
-          state.shadowLiftAuto = state._autoBeforeMeter;
-          state._autoBeforeMeter = null;
-        }
-        applyCameraFocusAt(pt.nx, pt.ny);
-      } else {
-        state.focusPoint = null;
-        state.meterPoint = { ...pt };
-        if (state._autoBeforeMeter === null) state._autoBeforeMeter = Boolean(state.shadowLiftAuto);
-        state.shadowLiftAuto = true;
-        autoShadowState.lastSampleMs = -9999;
-      }
-      syncSlidersUI();
+      // 點圓圈：重新對焦一次（已不再切換成測光）
+      const pt = state.focusPoint || state.meterPoint || { nx: 0.5, ny: 0.5 };
+      state.tapMode = 'focus';
+      state.focusPoint = { ...pt };
+      state.meterPoint = null;
+      applyCameraFocusAt(pt.nx, pt.ny);
       updateMeterUI();
     }
+
 
     if (meterCenterBtnEl) {
       meterCenterBtnEl.addEventListener('pointerdown', e => {
@@ -6774,7 +6765,7 @@
         btn.dataset.fx = opt.id;
         btn.className = 'fx-opt-btn';
         btn.innerHTML = `
-          <span class="text-base leading-none">${opt.icon}</span>
+          <canvas class="fx-ico" data-fxicon="${opt.id}" width="96" height="96" style="width:38px;height:38px"></canvas>
           <span class="text-[11px] leading-tight mt-0.5">${opt.name}</span>
         `;
         btn.addEventListener('click', async () => {
@@ -6819,6 +6810,7 @@
         });
         fxOptionsGrid.appendChild(btn);
       });
+      if (window.__drawFxIcons) window.__drawFxIcons();
       syncFxUI();
     }
 
@@ -7179,7 +7171,7 @@
       }
 
       fxCtx.clearRect(0, 0, W, H);
-      const isMirrored = (state.mode === 'camera' && state.mirror);
+      const isMirrored = (state.mode === 'camera' && state.mirror && !window.__noMir);
       const isPolaroidFrame = false;
       const zoom = state.zoom || 1.0;
       const t = nowMs * 0.001;
@@ -7830,10 +7822,12 @@
 
     document.querySelectorAll('.booth-mtheme-btn').forEach(btn => {
       btn.addEventListener('click', async () => {
-        if (typeof pushUndoSnapshot === 'function') pushUndoSnapshot();
+        if (state.isEditingCompletedStrip && typeof pushUndoSnapshot === 'function') pushUndoSnapshot();
         setBoothTheme(btn.dataset.mtheme);
+        const _tok = (window.__bthTok = (window.__bthTok || 0) + 1);
         if (boothState.lastCompletedShots.length > 0) {
           const url = await composeBoothStrip(boothState.lastCompletedShots);
+          if (_tok !== window.__bthTok) return;
           state.lastFastUrl = url;
           capturedImg.src = url;
           downloadLink.href = url;
@@ -7843,8 +7837,14 @@
 
     function captureRawShotRecord() {
       const src = getActiveSourceDimensions();
-      const cw = glCanvas.width || 840;
-      const ch = glCanvas.height || 570;
+      const cw0 = glCanvas.width || 840;
+      const ch0 = glCanvas.height || 570;
+      const _cAsp0 = cw0 / Math.max(1, ch0);
+      const _sAsp0 = src.w / Math.max(1, src.h);
+      const _cropW = _sAsp0 > _cAsp0 ? src.h * _cAsp0 : src.w;
+      const _qs = Math.max(1, Math.min(2, _cropW / cw0));
+      const cw = Math.round(cw0 * _qs);
+      const ch = Math.round(ch0 * _qs);
       const cv = document.createElement('canvas');
       cv.width = cw;
       cv.height = ch;
@@ -7859,7 +7859,7 @@
         sh = src.w / cAsp;
         sy = (src.h - sh) * 0.5;
       }
-      if (state.mode === 'camera' && state.mirror) {
+      if (state.mode === 'camera' && state.mirror && !window.__noMir) {
         ctx.translate(cw, 0);
         ctx.scale(-1, 1);
       }
@@ -8189,7 +8189,7 @@
       const W = padX * 2 + cols * cellW + (cols - 1) * gap;
       const H = padTop + padBot + rows * cellH + (rows - 1) * gap;
 
-      const outScale = 2;
+      const outScale = 3;
       const c = document.createElement('canvas');
       c.width = W * outScale;
       c.height = H * outScale;
@@ -8408,7 +8408,10 @@
         ctx.fillRect(bx, H - 72, bw, 36);
         bx += bw + (i % 2 === 0 ? 3 : 2);
       }
-      return c.toDataURL('image/png');
+      const _blobUrl = await new Promise(res => {
+        try { c.toBlob(b => res(b ? URL.createObjectURL(b) : null), 'image/png'); } catch (_) { res(null); }
+      });
+      return _blobUrl || c.toDataURL('image/png');
     }
 
     let polaroidShotCount = 0;
@@ -8889,7 +8892,7 @@
         cv.width = src.w;
         cv.height = src.h;
         const ctx = cv.getContext('2d');
-        if (state.mode === 'camera' && state.mirror) {
+        if (state.mode === 'camera' && state.mirror && !window.__noMir) {
           ctx.translate(cv.width, 0);
           ctx.scale(-1, 1);
         }
@@ -9640,7 +9643,7 @@
         cv.width = s.w;
         cv.height = s.h;
         const ctx = cv.getContext('2d');
-        if (state.mode === 'camera' && state.mirror) {
+        if (state.mode === 'camera' && state.mirror && !window.__noMir) {
           ctx.translate(cv.width, 0);
           ctx.scale(-1, 1);
         }
@@ -9724,7 +9727,7 @@
       if (savedStore.gestureMode) state.gestureMode = savedStore.gestureMode;
       if (typeof savedStore.gestureDelaySec === 'number') state.gestureDelaySec = savedStore.gestureDelaySec;
       if (['custom', 'all_auto', 'all_off'].includes(savedStore.shadowGlobalMode)) state.shadowGlobalMode = savedStore.shadowGlobalMode;
-      if (['focus', 'meter'].includes(savedStore.tapMode)) state.tapMode = savedStore.tapMode;
+      state.tapMode = 'focus';
       if (state.gestureMode !== 'none' && typeof ensureGestureRecognizer === 'function') ensureGestureRecognizer();
       if (typeof syncModeUI === 'function') syncModeUI();
       if (typeof syncFrameModeUI === 'function') syncFrameModeUI();
@@ -9947,6 +9950,137 @@
       }
     }).observe(document.body, { childList: true, subtree: true });
 
+    // ---------- 特效圖示：用實際特效的繪製程式畫在示範臉上 ----------
+    window.__drawFxIcons = function () {
+      const cvs = document.querySelectorAll('canvas[data-fxicon]');
+      if (!cvs.length) return;
+      const face = new Array(478).fill(null).map(() => ({ x: 48, y: 60 }));
+      const set = (i, x, y) => { face[i] = { x, y }; };
+      set(33, 38, 60); set(263, 58, 60); set(1, 48, 70); set(10, 48, 40); set(152, 48, 94);
+      set(116, 33, 74); set(345, 63, 74); set(13, 48, 80); set(14, 48, 83); set(61, 42, 81); set(291, 54, 81);
+      cvs.forEach(cv => {
+        const id = cv.dataset.fxicon;
+        const ctx = cv.getContext('2d');
+        ctx.clearRect(0, 0, 96, 96);
+        ctx.save();
+        ctx.beginPath(); ctx.arc(48, 48, 46, 0, Math.PI * 2); ctx.clip();
+        ctx.fillStyle = '#57534e'; ctx.fillRect(0, 0, 96, 96);
+        ctx.fillStyle = '#3b2a22';
+        ctx.beginPath(); ctx.ellipse(48, 62, 27, 31, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#f3c9a8';
+        ctx.beginPath(); ctx.ellipse(48, 69, 23, 27, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#3b2a22';
+        ctx.beginPath(); ctx.ellipse(48, 46, 24, 10, 0, Math.PI, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#292524';
+        ctx.beginPath(); ctx.arc(38, 60, 2.4, 0, Math.PI * 2); ctx.arc(58, 60, 2.4, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#b4534a'; ctx.lineWidth = 2; ctx.lineCap = 'round';
+        ctx.beginPath(); ctx.arc(48, 77, 5, 0.15 * Math.PI, 0.85 * Math.PI); ctx.stroke();
+        if (id !== 'none' && typeof drawFaceEffectFrame === 'function') {
+          try { drawFaceEffectFrame(ctx, id, [face], (f, i) => f[i], 0.4, {}); } catch (_) {}
+        }
+        ctx.restore();
+        if (id === 'none') {
+          ctx.strokeStyle = 'rgba(250,250,249,.85)'; ctx.lineWidth = 5; ctx.lineCap = 'round';
+          ctx.beginPath(); ctx.arc(48, 48, 36, 0, Math.PI * 2); ctx.moveTo(23, 73); ctx.lineTo(73, 23); ctx.stroke();
+        }
+      });
+    };
+    [0, 600, 1800].forEach(ms => setTimeout(() => { if (window.__drawFxIcons) window.__drawFxIcons(); }, ms));
+
+    // ---------- 前鏡頭橫拿時鏡像改由來源處理；對焦點換算到影像座標 ----------
+    Object.defineProperty(window, '__noMir', { configurable: true, get() {
+      return Math.abs(state.devRot || 0) === 90 && state.frameMode !== 'polaroid' && state.frameMode !== 'booth';
+    } });
+    window.__srcXf = null;
+    window.__toVideoPoint = function (nx, ny) {
+      const gl = $('glCanvas');
+      const rect = gl.getBoundingClientRect();
+      const cl = v => Math.max(0, Math.min(1, v));
+      if (!rect.width || !rect.height) return { x: nx, y: ny };
+      const cAsp = (gl.width || 1) / (gl.height || 1), elAsp = rect.width / rect.height;
+      let dw = rect.width, dh = rect.height, ox = 0, oy = 0;
+      if (cAsp > elAsp) { dh = rect.width / cAsp; oy = (rect.height - dh) / 2; } else { dw = rect.height * cAsp; ox = (rect.width - dw) / 2; }
+      const u = cl((nx * rect.width - ox) / dw), v = cl((ny * rect.height - oy) / dh);
+      const sx = state._lastScaleX || 1, sy = state._lastScaleY || 1;
+      const ez = Math.max(state._lastEffZoom || state.zoom || 1, 0.05);
+      let ux = ((u - 0.5) / ez) * sx + 0.5 + (state._lastEffPanX || 0);
+      let uy = ((v - 0.5) / ez) * sy + 0.5 + (state._lastEffPanY || 0);
+      if (state.mirror && !window.__noMir) ux = 1 - ux;
+      const xf = window.__srcXf;
+      if (xf) {
+        if (xf.flip) uy = 1 - uy;
+        if (xf.tot) {
+          const a = -xf.tot * Math.PI / 180, x = ux - 0.5, y = uy - 0.5;
+          ux = x * Math.cos(a) - y * Math.sin(a) + 0.5;
+          uy = x * Math.sin(a) + y * Math.cos(a) + 0.5;
+        }
+      }
+      return { x: cl(ux), y: cl(uy) };
+    };
+
+    // ---------- 比例文字：橫拿時 3:4 顯示成 4:3 ----------
+    function swapActive() {
+      if (Math.abs(state.devRot || 0) !== 90 || state.frameMode !== 'none' || state.isEditingCompletedStrip) return false;
+      if (state.mode === 'camera') return true;
+      if (state.mode === 'review') return Math.abs(state._base || 0) === 90;
+      return false;
+    }
+    window.__swapLabel = function (label) {
+      if (swapActive() && /^\d+:\d+(\.\d+)?$/.test(label)) { const p = label.split(':'); return p[1] + ':' + p[0]; }
+      return label;
+    };
+    let lastSwap = null;
+    function syncRatioTexts() {
+      const sw = swapActive();
+      if (sw === lastSwap) return;
+      lastSwap = sw;
+      const flip = k => (sw && /^\d+:\d+$/.test(k)) ? k.split(':')[1] + ':' + k.split(':')[0] : (k === 'free' ? '自由' : k);
+      document.querySelectorAll('#normalRatioOpts .ratio-btn').forEach(b => {
+        const sp = b.querySelector('span'); if (sp) sp.textContent = flip(b.dataset.ratio);
+      });
+      document.querySelectorAll('.settings-ratio-btn').forEach(b => { b.textContent = flip(b.dataset.sratio); });
+      try { _lastRatioLabelText = null; syncRatioLabelUI(); } catch (_) {}
+    }
+
+    // ---------- 下拉選單：橫拿時用會跟著轉向的自製選單 ----------
+    function closeSelPopup() { const o = $('selPopup'); if (o) o.remove(); }
+    function openSelPopup(sel) {
+      closeSelPopup();
+      const ov = document.createElement('div');
+      ov.id = 'selPopup';
+      ov.style.cssText = 'position:fixed;inset:0;z-index:2147483000;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;';
+      const box = document.createElement('div');
+      box.style.cssText = 'background:#1c1917;border:1px solid rgba(255,255,255,.15);border-radius:16px;padding:6px;max-height:86%;max-width:92%;overflow:auto;display:flex;flex-direction:column;gap:2px;';
+      Array.from(sel.options).forEach(o => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = o.textContent;
+        const on = o.value === sel.value;
+        b.style.cssText = 'text-align:left;padding:10px 16px;border-radius:12px;font-size:14px;color:' + (on ? '#1c1917' : '#f5f5f4') + ';background:' + (on ? '#fef3c7' : 'transparent') + ';';
+        b.addEventListener('click', e => {
+          e.stopPropagation();
+          sel.value = o.value;
+          sel.dispatchEvent(new Event('input', { bubbles: true }));
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+          closeSelPopup();
+        });
+        box.appendChild(b);
+      });
+      ov.addEventListener('click', e => { if (e.target === ov) closeSelPopup(); });
+      box.addEventListener('click', e => e.stopPropagation());
+      ov.appendChild(box);
+      (root || document.body).appendChild(ov);
+    }
+    ['mousedown', 'pointerdown'].forEach(t => document.addEventListener(t, e => {
+      if ((state.devRot || 0) !== 0 && e.target && e.target.tagName === 'SELECT') e.preventDefault();
+    }, true));
+    document.addEventListener('click', e => {
+      const t = e.target;
+      if ((state.devRot || 0) !== 0 && t && t.tagName === 'SELECT' && !t.disabled) {
+        e.preventDefault(); e.stopPropagation(); openSelPopup(t);
+      }
+    }, true);
+
     // ---------- 相機來源：依方向與邊框模式調整 ----------
     let rc = null, lastT = -1, lastKey = '';
     const n180 = d => { d = ((d % 360) + 360) % 360; return d === 270 ? -90 : d; };
@@ -9954,19 +10088,21 @@
       const c = state.devRot || 0;
       const framed = (state.frameMode === 'polaroid' || state.frameMode === 'booth');
       // 有邊框：把影像轉正（整個預覽框之後再轉向）；無邊框：只有前鏡頭橫拿時需要換成橫向鏡像
-      let tot = comp + (framed ? -c : ((state.mirror && Math.abs(c) === 90) ? 180 : 0));
-      tot = n180(tot);
-      if (!tot) return null;
+      const flip = !framed && state.mirror && Math.abs(c) === 90;
+      let tot = n180(comp + (framed ? -c : 0));
+      window.__srcXf = (tot || flip) ? { tot, flip } : null;
+      if (!tot && !flip) return null;
       const swap = Math.abs(tot) === 90;
       const w = swap ? v.videoHeight : v.videoWidth, h = swap ? v.videoWidth : v.videoHeight;
       if (!rc) rc = document.createElement('canvas');
-      const key = tot + '|' + (state.mirror ? 1 : 0);
+      const key = tot + '|' + (flip ? 1 : 0);
       if (rc.width !== w || rc.height !== h) { rc.width = w; rc.height = h; lastT = -1; }
       if (v.currentTime !== lastT || key !== lastKey) {
         const ctx = rc.getContext('2d');
         ctx.setTransform(1, 0, 0, 1, 0, 0);
         ctx.clearRect(0, 0, w, h);
         ctx.translate(w / 2, h / 2);
+        if (flip) ctx.scale(1, -1);
         ctx.rotate(tot * Math.PI / 180);
         ctx.drawImage(v, -v.videoWidth / 2, -v.videoHeight / 2);
         lastT = v.currentTime; lastKey = key;
@@ -10119,7 +10255,7 @@
       ['pointerup', 'pointercancel', 'touchcancel', 'mouseup', 'blur'].forEach(t => window.addEventListener(t, stop));
       document.addEventListener('visibilitychange', stop);
     }
-    setInterval(() => { applyLayers(); syncMirrorLock(); }, 200);
+    setInterval(() => { applyLayers(); syncMirrorLock(); syncRatioTexts(); }, 200);
   })();
   </script>
 </body>
