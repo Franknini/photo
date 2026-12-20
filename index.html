@@ -78,6 +78,8 @@
     body[data-rot="90"] #meterReticle, body[data-rot="-90"] #meterReticle, body[data-rot="180"] #meterReticle {
       transform-origin: 0 0; rotate: var(--rot); transition: rotate 0.25s ease;
     }
+    body[data-fr] .rt-w { display: contents !important; rotate: none !important; }
+    body[data-fr] svg, body[data-fr] #focusReticle, body[data-fr] #meterReticle { rotate: none !important; }
   </style>
 </head>
 <body class="h-[100dvh] w-full flex flex-col items-center justify-between select-none bg-[#090a0c]">
@@ -4523,6 +4525,8 @@
         return { el: state.reviewCanvas, w: state.reviewCanvas.width, h: state.reviewCanvas.height };
       }
       if (state.mode === 'camera' && videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
+        const fv = window.__framedVideo ? window.__framedVideo(videoEl) : null;
+        if (fv) return fv;
         return { el: videoEl, w: videoEl.videoWidth, h: videoEl.videoHeight };
       }
       if (state.mode === 'image' && state.uploadedImg) {
@@ -9677,7 +9681,7 @@
       let ax = g.x, ay = g.y;
       if (isIOS) { ax = -ax; ay = -ay; }
       let next = null;
-      if (Math.abs(ax) > 6.5 && Math.abs(ax) > Math.abs(ay) + 2) next = ax > 0 ? 90 : -90;
+      if (Math.abs(ax) > 6.5 && Math.abs(ax) > Math.abs(ay) + 2) next = ax > 0 ? -90 : 90;
       else if (ay > 6.5 && ay > Math.abs(ax) + 2) next = 0;
       if (next === null) return;
       if (next === cand) candN++; else { cand = next; candN = 1; }
@@ -9723,7 +9727,8 @@
 
     // ---- 輸出轉向：依拍攝當下的手機方向旋轉成品 ----
     window.__outRot = function (cv) {
-      const a = -(state._base || 0);
+      const framed = (state.frameMode === 'polaroid' || state.frameMode === 'booth');
+      const a = (framed ? 1 : -1) * (state._base || 0);
       if (!a) return cv;
       const out = document.createElement('canvas');
       out.width = cv.height; out.height = cv.width;
@@ -9756,6 +9761,46 @@
         window.__rotateUrl(h).then(u => { made.add(u); dl.setAttribute('href', u); }, () => {});
       }).observe(dl, { attributes: true, attributeFilter: ['href'] });
     }
+
+    // ---- 有邊框：預覽影像先轉正，整個版面一起轉向 ----
+    let rc = null, lastT = -1, lastA = 0;
+    window.__framedVideo = function (v) {
+      const a = -(state.devRot || 0);
+      if (!a || (state.frameMode !== 'polaroid' && state.frameMode !== 'booth')) return null;
+      const w = v.videoHeight, h = v.videoWidth;
+      if (!rc) rc = document.createElement('canvas');
+      if (rc.width !== w || rc.height !== h) { rc.width = w; rc.height = h; lastT = -1; }
+      if (v.currentTime !== lastT || a !== lastA) {
+        const ctx = rc.getContext('2d');
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, w, h);
+        ctx.translate(w / 2, h / 2);
+        ctx.rotate(a * Math.PI / 180);
+        ctx.drawImage(v, -v.videoWidth / 2, -v.videoHeight / 2);
+        lastT = v.currentTime; lastA = a;
+      }
+      return { el: rc, w, h };
+    };
+    let lastFr = '';
+    function applyFrameRot() {
+      const root = document.querySelector('body > div');
+      if (!root) return;
+      const fr = (state.frameMode === 'polaroid' || state.frameMode === 'booth') && (state.devRot || 0) !== 0;
+      const key = fr ? String(state.devRot) : '';
+      if (key === lastFr) return;
+      lastFr = key;
+      if (fr) {
+        document.body.dataset.fr = '1';
+        const k = Math.min(window.innerWidth / window.innerHeight, window.innerHeight / window.innerWidth);
+        root.style.transition = 'rotate 0.25s ease, scale 0.25s ease';
+        root.style.rotate = state.devRot + 'deg';
+        root.style.scale = String(k);
+      } else {
+        delete document.body.dataset.fr;
+        root.style.rotate = ''; root.style.scale = '';
+      }
+    }
+    setInterval(applyFrameRot, 150);
 
     // ---- 精修／匯入圖片：畫面隨手機方向轉向（成品方向不變） ----
     let lastKey = '';
