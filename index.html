@@ -72,16 +72,16 @@
     body[data-rot="90"] .rt-w { flex-direction: row-reverse; }
     body[data-rot="-90"] .rt-w { flex-direction: row; }
     body[data-rot="90"] .rt-c, body[data-rot="-90"] .rt-c {
-      display: inline-block; white-space: pre; rotate: var(--rot); transition: rotate 0.25s ease;
+      display: inline-block; white-space: pre; rotate: var(--rot); 
     }
     body[data-rot="90"] .rt-l, body[data-rot="-90"] .rt-l {
       display: inline-block; writing-mode: vertical-rl; text-orientation: sideways; white-space: nowrap;
     }
     body[data-rot="-90"] .rt-l { rotate: 180deg; }
-    body[data-rot="90"] svg, body[data-rot="-90"] svg { rotate: var(--rot); transition: rotate 0.25s ease; }
+    body[data-rot="90"] svg, body[data-rot="-90"] svg { rotate: var(--rot);  }
     body[data-rot="90"] #focusReticle, body[data-rot="-90"] #focusReticle,
     body[data-rot="90"] #meterReticle, body[data-rot="-90"] #meterReticle {
-      transform-origin: 0 0; rotate: var(--rot); transition: rotate 0.25s ease;
+      transform-origin: 0 0; rotate: var(--rot); 
     }
     /* 畫面上的按鈕／提示：整個轉成橫排，並放到橫向畫面的四個角落 */
     body[data-rot="90"] :is(#zoomPill, #compareBtn, #boothCellRetakeBtn, #boothHud, #clearMeterBtn, #cropRatioHud, #toast, #gestureHud),
@@ -108,6 +108,27 @@
     body[data-rot="-90"] #boothHud { left: 0.75rem !important; }
     body[data-rot="90"] :is(#toast, #gestureHud) { right: 3.5rem !important; }
     body[data-rot="-90"] :is(#toast, #gestureHud) { left: 3.5rem !important; }
+    /* 手機轉 180°（倒過來） */
+    body[data-rot="180"] .rt-w { display: inline-flex; flex-wrap: wrap; flex-direction: row-reverse; }
+    body[data-rot="180"] .rt-c { display: inline-block; white-space: pre; rotate: 180deg; }
+    body[data-rot="180"] .rt-l { display: inline-block; white-space: nowrap; rotate: 180deg; }
+    body[data-rot="180"] svg { rotate: 180deg; }
+    body[data-rot="180"] #focusReticle, body[data-rot="180"] #meterReticle { transform-origin: 0 0; rotate: 180deg; }
+    body[data-rot="180"] :is(#zoomPill, #compareBtn, #boothCellRetakeBtn, #boothHud, #clearMeterBtn, #cropRatioHud, #toast, #gestureHud, select) { rotate: 180deg; }
+    body[data-rot="180"] :is(#zoomPill, #compareBtn, #boothCellRetakeBtn, #boothHud, #clearMeterBtn, #cropRatioHud, #toast, #gestureHud) :is(.rt-w, .rt-c, .rt-l) { display: contents !important; rotate: none !important; }
+    body[data-rot="180"] :is(#zoomPill, #compareBtn, #boothCellRetakeBtn, #boothHud, #clearMeterBtn, #cropRatioHud, #toast, #gestureHud) svg { rotate: none; }
+    body[data-rot="180"] #stageCtrlBar { top: 0.75rem; bottom: auto; flex-direction: row-reverse; align-items: flex-start; }
+    body[data-rot="180"] #undoEditBtn { top: auto !important; left: auto !important; right: 0.75rem !important; bottom: 0.75rem !important; }
+    body[data-rot="180"] #clearMeterBtn { top: auto !important; right: auto !important; left: 0.75rem !important; bottom: 0.75rem !important; }
+    body[data-rot="180"] #boothHud { top: auto !important; bottom: 0.75rem !important; }
+    body[data-rot="180"] :is(#toast, #gestureHud) { top: auto !important; bottom: 3.5rem !important; }
+    /* 下拉選單文字也要轉向 */
+    body[data-rot="90"] select, body[data-rot="-90"] select {
+      writing-mode: vertical-rl; text-orientation: sideways;
+      padding: 0 !important; padding-inline: 0.5rem !important; padding-block: 0.25rem !important;
+    }
+    body[data-rot="-90"] select { rotate: 180deg; }
+    body[data-strip-rot] #boothCellHighlightLayer { display: none !important; }
     /* 邊框卡片上的字跟著卡片一起轉，不另外轉 */
     body[data-rot] #polaroidLiveOverlay :is(.rt-w, .rt-c, .rt-l) { display: contents !important; rotate: none !important; }
     body[data-rot] #polaroidLiveOverlay svg { rotate: none !important; }
@@ -716,6 +737,10 @@
           <div class="px-3.5 py-2.5 flex items-center justify-between gap-2">
             <span class="text-stone-100 text-[13px] shrink-0">提示訊息</span>
             <button id="uiToastToggle" type="button" class="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-amber-100 text-stone-900 transition shrink-0">開</button>
+          </div>
+          <div class="px-3.5 py-2.5 flex items-center justify-between gap-2">
+            <span class="text-stone-100 text-[13px] shrink-0">轉向功能</span>
+            <button id="uiRotBtn" type="button" class="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-amber-100 text-stone-900 transition shrink-0">自動</button>
           </div>
           <div class="px-3.5 py-2.5 flex items-center justify-between gap-2">
             <span class="text-stone-100 text-[13px] shrink-0">全螢幕</span>
@@ -4563,9 +4588,15 @@
     function getActiveSourceDimensions() {
       if (state.mode === 'review' && state.isEditingCompletedStrip && state.comparing && state.stripEdit && state.stripEdit.rawStripCanvas) {
         const rc = state.stripEdit.rawStripCanvas;
+        const rr = window.__stripSrc ? window.__stripSrc(rc) : null;
+        if (rr) return rr;
         return { el: rc, w: rc.width, h: rc.height };
       }
       if (state.mode === 'review' && state.reviewCanvas && state.reviewCanvas.width > 0) {
+        if (state.isEditingCompletedStrip && window.__stripSrc) {
+          const rr = window.__stripSrc(state.reviewCanvas);
+          if (rr) return rr;
+        }
         return { el: state.reviewCanvas, w: state.reviewCanvas.width, h: state.reviewCanvas.height };
       }
       if (state.mode === 'camera' && videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
@@ -4961,7 +4992,7 @@
 
     function setZoom(z) {
       const minZ = getMinZoom();
-      state.zoom = Math.max(minZ, Math.min(4.0, z));
+      state.zoom = Math.max(minZ, Math.min((state.isEditingCompletedStrip && state.devRot) ? 12.0 : 4.0, z));
       zoomPill.textContent = state.zoom.toFixed(1) + 'x';
     }
 
@@ -4973,7 +5004,8 @@
         const _x = dxPx * Math.cos(_a) - dyPx * Math.sin(_a);
         const _y = dxPx * Math.sin(_a) + dyPx * Math.cos(_a);
         dxPx = _x; dyPx = _y;
-        if (Math.abs(_d) === 90) r = { width: r.height, height: r.width };
+        if (window.__layersF) { const _k = window.__stageK || 1; dxPx /= _k; dyPx /= _k; }
+        else if (Math.abs(_d) === 90) r = { width: r.height, height: r.width };
       }
       if (!r.width || !r.height) return;
       const sx = state._lastScaleX || 1.0;
@@ -9747,12 +9779,63 @@
     });
     document.addEventListener('fullscreenchange', syncFsBtn);
 
-    // ---------- 手機自動旋轉：版面照直式排，文字與畫面轉向 ----------
+    // ---------- 轉向：用感應器偵測（自動／鎖住），並嘗試鎖定直向 ----------
+    const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent);
+    prefs.rotMode = prefs.rotMode === 'lock' ? 'lock' : 'auto';
+    let phys = 0, cand = null, candN = 0;
+    function applyDev() {
+      const r = prefs.rotMode === 'lock' ? 0 : phys;
+      if (r === state.devRot && document.body.dataset.rot === String(r)) return;
+      state.devRot = r;
+      document.body.dataset.rot = String(r);
+      document.documentElement.style.setProperty('--rot', r + 'deg');
+    }
+    function onMotion(e) {
+      const g = e.accelerationIncludingGravity;
+      if (!g || g.x == null || g.y == null) return;
+      let ax = g.x, ay = g.y;
+      if (isIOS) { ax = -ax; ay = -ay; }
+      let next = null;
+      if (Math.abs(ax) > 6.5 && Math.abs(ax) > Math.abs(ay) + 2) next = ax > 0 ? 90 : -90;
+      else if (ay > 6.5 && ay > Math.abs(ax) + 2) next = 0;
+      else if (ay < -6.5 && -ay > Math.abs(ax) + 2) next = 180;
+      if (next === null) return;
+      if (next === cand) candN++; else { cand = next; candN = 1; }
+      if (candN >= 4 && next !== phys) { phys = next; applyDev(); }
+    }
+    window.addEventListener('devicemotion', onMotion);
+    const rotBtn = $('uiRotBtn');
+    function syncRotBtn() {
+      if (!rotBtn) return;
+      const auto = prefs.rotMode === 'auto';
+      rotBtn.textContent = auto ? '自動' : '鎖住';
+      rotBtn.className = auto
+        ? 'px-2.5 py-1 rounded-full text-[11px] font-semibold bg-amber-100 text-stone-900 transition shrink-0'
+        : 'px-2.5 py-1 rounded-full text-[11px] font-semibold bg-stone-800 text-stone-400 border border-white/15 transition shrink-0';
+    }
+    if (rotBtn) rotBtn.addEventListener('click', () => {
+      prefs.rotMode = prefs.rotMode === 'auto' ? 'lock' : 'auto';
+      savePrefs(); syncRotBtn(); applyDev();
+    });
+    syncRotBtn();
+    function tryLock() {
+      try { if (screen.orientation && screen.orientation.lock) screen.orientation.lock('portrait').catch(() => {}); } catch (_) {}
+    }
+    document.addEventListener('fullscreenchange', () => { if (document.fullscreenElement) tryLock(); });
+    document.addEventListener('pointerdown', () => {
+      try {
+        if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function') DeviceMotionEvent.requestPermission().catch(() => {});
+        if (!document.fullscreenElement && document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().then(tryLock).catch(() => {});
+        else tryLock();
+      } catch (_) {}
+    }, { once: true, capture: true });
+
+    // ---------- 頁面被系統轉成橫向時（沒鎖成功），把版面轉回直式 ----------
     const dW = Object.getOwnPropertyDescriptor(window, 'innerWidth');
     const dH = Object.getOwnPropertyDescriptor(window, 'innerHeight');
     const realW = () => (dW && dW.get) ? dW.get.call(window) : window.innerWidth;
     const realH = () => (dH && dH.get) ? dH.get.call(window) : window.innerHeight;
-    let comp = 0; // 0 / 90 / -90：頁面被系統轉成橫向時，用來把版面轉回直式
+    let comp = 0; // 0 / 90 / -90
     if (dW && dW.get && dH && dH.get) {
       Object.defineProperty(window, 'innerWidth', { configurable: true, get() { return comp ? dH.get.call(window) : dW.get.call(window); } });
       Object.defineProperty(window, 'innerHeight', { configurable: true, get() { return comp ? dW.get.call(window) : dH.get.call(window); } });
@@ -9768,9 +9851,6 @@
       if (realW() > realH()) { if (a === 90) c = 90; else if (a === 270) c = -90; }
       if (c === comp) return;
       comp = c;
-      state.devRot = c;
-      document.body.dataset.rot = String(c);
-      document.documentElement.style.setProperty('--rot', c + 'deg');
       if (!root) return;
       if (c) {
         root.style.cssText = 'display:flex;flex-direction:column;align-items:center;justify-content:space-between;position:fixed;left:50%;top:50%;overflow:hidden;' +
@@ -9784,6 +9864,7 @@
     if (screen.orientation) screen.orientation.addEventListener('change', updateOrientation);
     setInterval(updateOrientation, 300);
     updateOrientation();
+    applyDev();
 
     // 版面被轉回直式後，觸控座標與元素位置也要換算回直式座標
     function mapPt(x, y) {
@@ -9807,8 +9888,17 @@
         [e.touches, e.changedTouches, e.targetTouches].forEach(list => { if (list) for (const tc of list) mapObj(tc); });
       }, true);
     }, { passive: true });
+    let layersF = false;
+    const LAYER_SET = new Set(['glCanvas', 'fxOverlayCanvas', 'boothCellHighlightLayer', 'globalPolaroidFrame', 'polaroidEditDevOverlay', 'polaroidLiveOverlay']);
     const _gbcr = Element.prototype.getBoundingClientRect;
     Element.prototype.getBoundingClientRect = function () {
+      if (layersF && this.id && LAYER_SET.has(this.id)) {
+        const st = document.getElementById('stageWrapper');
+        const fs = st.getBoundingClientRect();
+        let x = 0, y = 0, el = this;
+        while (el && el !== st) { x += el.offsetLeft; y += el.offsetTop; el = el.offsetParent; }
+        if (el === st) return new DOMRect(fs.left + x, fs.top + y, this.offsetWidth, this.offsetHeight);
+      }
       const r = _gbcr.call(this);
       if (!comp || !root || !(root === this || root.contains(this))) return r;
       const pts = [mapPt(r.left, r.top), mapPt(r.right, r.top), mapPt(r.left, r.bottom), mapPt(r.right, r.bottom)];
@@ -9857,25 +9947,55 @@
       }
     }).observe(document.body, { childList: true, subtree: true });
 
-    // ---------- 相機畫面：不套邊框時，把來源轉成直式（拍出來的圖會轉成橫向） ----------
+    // ---------- 相機來源：依方向與邊框模式調整 ----------
     let rc = null, lastT = -1, lastKey = '';
+    const n180 = d => { d = ((d % 360) + 360) % 360; return d === 270 ? -90 : d; };
     window.__framedVideo = function (v) {
       const c = state.devRot || 0;
-      if (!c || state.frameMode === 'polaroid' || state.frameMode === 'booth') return null;
-      const w = v.videoHeight, h = v.videoWidth;
+      const framed = (state.frameMode === 'polaroid' || state.frameMode === 'booth');
+      // 有邊框：把影像轉正（整個預覽框之後再轉向）；無邊框：只有前鏡頭橫拿時需要換成橫向鏡像
+      let tot = comp + (framed ? -c : ((state.mirror && Math.abs(c) === 90) ? 180 : 0));
+      tot = n180(tot);
+      if (!tot) return null;
+      const swap = Math.abs(tot) === 90;
+      const w = swap ? v.videoHeight : v.videoWidth, h = swap ? v.videoWidth : v.videoHeight;
       if (!rc) rc = document.createElement('canvas');
-      const key = c + '|' + (state.mirror ? 1 : 0);
+      const key = tot + '|' + (state.mirror ? 1 : 0);
       if (rc.width !== w || rc.height !== h) { rc.width = w; rc.height = h; lastT = -1; }
       if (v.currentTime !== lastT || key !== lastKey) {
         const ctx = rc.getContext('2d');
         ctx.setTransform(1, 0, 0, 1, 0, 0);
         ctx.clearRect(0, 0, w, h);
         ctx.translate(w / 2, h / 2);
-        ctx.rotate((c + (state.mirror ? 180 : 0)) * Math.PI / 180);
+        ctx.rotate(tot * Math.PI / 180);
         ctx.drawImage(v, -v.videoWidth / 2, -v.videoHeight / 2);
         lastT = v.currentTime; lastKey = key;
       }
       return { el: rc, w, h };
+    };
+
+    // ---------- 拍貼成品編輯：橫拿時把成品條轉正顯示（預覽區維持滿版，可放大到貼齊左右邊緣） ----------
+    let frameId = 0;
+    (function tick() { frameId++; requestAnimationFrame(tick); })();
+    const stripCache = new Map();
+    window.__stripSrc = function (cv) {
+      const d = state.devRot || 0;
+      if (!d) return null;
+      const swap = Math.abs(d) === 90;
+      const w = swap ? cv.height : cv.width, h = swap ? cv.width : cv.height;
+      let e = stripCache.get(cv);
+      if (!e) { e = { c: document.createElement('canvas'), f: -1, d: 0 }; stripCache.set(cv, e); }
+      if (e.c.width !== w || e.c.height !== h) { e.c.width = w; e.c.height = h; e.f = -1; }
+      if (e.f !== frameId || e.d !== d) {
+        const ctx = e.c.getContext('2d');
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, w, h);
+        ctx.translate(w / 2, h / 2);
+        ctx.rotate(d * Math.PI / 180);
+        ctx.drawImage(cv, -cv.width / 2, -cv.height / 2);
+        e.f = frameId; e.d = d;
+      }
+      return { el: e.c, w, h };
     };
 
     // ---------- 輸出：依拍攝當下的方向轉成品（有邊框時維持原比例不轉） ----------
@@ -9884,7 +10004,8 @@
       const a = framed ? 0 : -(state._base || 0);
       if (!a) return cv;
       const out = document.createElement('canvas');
-      out.width = cv.height; out.height = cv.width;
+      const sw = Math.abs(a) === 90;
+      out.width = sw ? cv.height : cv.width; out.height = sw ? cv.width : cv.height;
       const ctx = out.getContext('2d');
       ctx.translate(out.width / 2, out.height / 2);
       ctx.rotate(a * Math.PI / 180);
@@ -9919,18 +10040,21 @@
     const RESET = ['position', 'left', 'top', 'width', 'height', 'maxWidth', 'maxHeight', 'translate', 'rotate', 'scale', 'transformOrigin'];
     const norm90 = d => { d = ((d % 360) + 360) % 360; return d === 270 ? -90 : (d === 180 ? 180 : d); };
     window.__stageD = () => state._stageD || 0;
+    window.__layersF = false; window.__stageK = 1;
     function applyLayers() {
       const st = $('stageWrapper');
       if (!st) return;
       const framed = (state.frameMode === 'polaroid' || state.frameMode === 'booth');
       const dev = state.devRot || 0;
       let mode = 'none', d = 0;
-      if (framed && dev) { mode = 'F'; d = dev; }
+      if (framed && dev && !(state.mode === 'review' && state.isEditingCompletedStrip)) { mode = 'F'; d = dev; }
       else if (!framed && (state.mode === 'review' || state.mode === 'image') && state.frameMode === 'none' && state.ratio !== 'free' && !state.isEditingCompletedStrip) {
         const base = state.mode === 'review' ? (state._base || 0) : 0;
         d = norm90(dev - base);
         if (d) mode = 'E';
       }
+      if (state.mode === 'review' && state.isEditingCompletedStrip && dev) document.body.dataset.stripRot = '1';
+      else delete document.body.dataset.stripRot;
       const W = st.clientWidth, H = st.clientHeight;
       const gl = $('glCanvas'), pf = $('globalPolaroidFrame');
       let cw = 0, ch = 0;
@@ -9945,9 +10069,11 @@
       if (key !== lastLayerKey) {
         lastLayerKey = key;
         state._stageD = mode === 'none' ? 0 : d;
+        layersF = (mode === 'F'); window.__layersF = layersF; window.__stageK = 1;
         LAYERS.forEach(id => { const el = $(id); if (el) RESET.forEach(k => { el.style[k] = ''; }); });
         if (mode === 'F' && cw && ch) {
           const k = Math.min(W / ch, H / cw);
+          window.__stageK = k;
           LAYERS.forEach(id => {
             const el = $(id); if (!el) return;
             el.style.transformOrigin = (W / 2 - el.offsetLeft) + 'px ' + (H / 2 - el.offsetTop) + 'px';
