@@ -67,19 +67,21 @@
     }
     /* ===== 橫向時文字／圖示／對焦圓圈轉向（版面不變） ===== */
     :root { --rot: 0deg; }
-    .rt-w { display: contents; }
-    body[data-rot="90"] .rt-w, body[data-rot="-90"] .rt-w, body[data-rot="180"] .rt-w {
-      display: inline-block; rotate: var(--rot); transition: rotate 0.25s ease;
+    .rt-w, .rt-c { display: contents; }
+    body[data-rot="90"] .rt-w, body[data-rot="-90"] .rt-w { display: inline-flex; flex-wrap: wrap; }
+    body[data-rot="90"] .rt-w { flex-direction: row-reverse; }
+    body[data-rot="-90"] .rt-w { flex-direction: row; }
+    body[data-rot="90"] .rt-c, body[data-rot="-90"] .rt-c {
+      display: inline-block; white-space: pre; rotate: var(--rot); transition: rotate 0.25s ease;
     }
-    body[data-rot="90"] svg, body[data-rot="-90"] svg, body[data-rot="180"] svg {
-      rotate: var(--rot); transition: rotate 0.25s ease;
-    }
-    body[data-rot="90"] #focusReticle, body[data-rot="-90"] #focusReticle, body[data-rot="180"] #focusReticle,
-    body[data-rot="90"] #meterReticle, body[data-rot="-90"] #meterReticle, body[data-rot="180"] #meterReticle {
+    body[data-rot="90"] svg, body[data-rot="-90"] svg { rotate: var(--rot); transition: rotate 0.25s ease; }
+    body[data-rot="90"] #focusReticle, body[data-rot="-90"] #focusReticle,
+    body[data-rot="90"] #meterReticle, body[data-rot="-90"] #meterReticle {
       transform-origin: 0 0; rotate: var(--rot); transition: rotate 0.25s ease;
     }
-    body[data-fr] .rt-w { display: contents !important; rotate: none !important; }
-    body[data-fr] svg, body[data-fr] #focusReticle, body[data-fr] #meterReticle { rotate: none !important; }
+    body[data-fr] #stageWrapper .rt-w { display: contents !important; }
+    body[data-fr] #stageWrapper .rt-c { display: contents !important; rotate: none !important; }
+    body[data-fr] #stageWrapper svg, body[data-fr] #stageWrapper #focusReticle, body[data-fr] #stageWrapper #meterReticle { rotate: none !important; }
   </style>
 </head>
 <body class="h-[100dvh] w-full flex flex-col items-center justify-between select-none bg-[#090a0c]">
@@ -9681,7 +9683,7 @@
       let ax = g.x, ay = g.y;
       if (isIOS) { ax = -ax; ay = -ay; }
       let next = null;
-      if (Math.abs(ax) > 6.5 && Math.abs(ax) > Math.abs(ay) + 2) next = ax > 0 ? -90 : 90;
+      if (Math.abs(ax) > 6.5 && Math.abs(ax) > Math.abs(ay) + 2) next = ax > 0 ? 90 : -90;
       else if (ay > 6.5 && ay > Math.abs(ax) + 2) next = 0;
       if (next === null) return;
       if (next === cand) candN++; else { cand = next; candN = 1; }
@@ -9702,17 +9704,23 @@
         acceptNode(n) {
           if (!n.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
           const p = n.parentElement;
-          if (!p || SKIP.has(p.tagName) || p.closest('svg') || p.classList.contains('rt-w')) return NodeFilter.FILTER_REJECT;
+          if (!p || SKIP.has(p.tagName) || p.closest('svg') || p.classList.contains('rt-w') || p.classList.contains('rt-c')) return NodeFilter.FILTER_REJECT;
           return NodeFilter.FILTER_ACCEPT;
         }
       });
       const list = [];
       while (walker.nextNode()) list.push(walker.currentNode);
       list.forEach(n => {
+        const txt = n.nodeValue.replace(/\s+/g, ' ').trim();
         const sp = document.createElement('span');
         sp.className = 'rt-w';
-        n.parentNode.insertBefore(sp, n);
-        sp.appendChild(n);
+        Array.from(txt).forEach(ch => {
+          const c = document.createElement('span');
+          c.className = 'rt-c';
+          c.textContent = ch;
+          sp.appendChild(c);
+        });
+        n.parentNode.replaceChild(sp, n);
       });
     }
     wrapText(document.body);
@@ -9728,7 +9736,7 @@
     // ---- 輸出轉向：依拍攝當下的手機方向旋轉成品 ----
     window.__outRot = function (cv) {
       const framed = (state.frameMode === 'polaroid' || state.frameMode === 'booth');
-      const a = (framed ? 1 : -1) * (state._base || 0);
+      const a = framed ? 0 : -(state._base || 0);
       if (!a) return cv;
       const out = document.createElement('canvas');
       out.width = cv.height; out.height = cv.width;
@@ -9781,23 +9789,45 @@
       }
       return { el: rc, w, h };
     };
-    let lastFr = '';
+    let lastFr = '', stageRotOn = false;
+    const _gbcr = Element.prototype.getBoundingClientRect;
+    Element.prototype.getBoundingClientRect = function () {
+      const r = _gbcr.call(this);
+      if (!stageRotOn) return r;
+      const st = document.getElementById('stageWrapper');
+      if (!st) return r;
+      if (this === st) {
+        const w = st.offsetWidth, h = st.offsetHeight;
+        const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+        return new DOMRect(cx - w / 2, cy - h / 2, w, h);
+      }
+      if (st.contains(this) && typeof this.offsetWidth === 'number') {
+        let x = 0, y = 0, el = this;
+        while (el && el !== st) { x += el.offsetLeft; y += el.offsetTop; el = el.offsetParent; }
+        if (el === st) {
+          const fs = st.getBoundingClientRect();
+          return new DOMRect(fs.left + x, fs.top + y, this.offsetWidth, this.offsetHeight);
+        }
+      }
+      return r;
+    };
     function applyFrameRot() {
-      const root = document.querySelector('body > div');
-      if (!root) return;
+      const st = document.getElementById('stageWrapper');
+      if (!st) return;
       const fr = (state.frameMode === 'polaroid' || state.frameMode === 'booth') && (state.devRot || 0) !== 0;
-      const key = fr ? String(state.devRot) : '';
+      const key = fr ? state.devRot + '|' + st.offsetWidth + 'x' + st.offsetHeight : '';
       if (key === lastFr) return;
       lastFr = key;
       if (fr) {
+        const k = Math.min(st.offsetWidth / st.offsetHeight, st.offsetHeight / st.offsetWidth);
+        st.style.rotate = state.devRot + 'deg';
+        st.style.scale = String(k);
+        stageRotOn = true;
         document.body.dataset.fr = '1';
-        const k = Math.min(window.innerWidth / window.innerHeight, window.innerHeight / window.innerWidth);
-        root.style.transition = 'rotate 0.25s ease, scale 0.25s ease';
-        root.style.rotate = state.devRot + 'deg';
-        root.style.scale = String(k);
       } else {
+        st.style.rotate = ''; st.style.scale = '';
+        stageRotOn = false;
         delete document.body.dataset.fr;
-        root.style.rotate = ''; root.style.scale = '';
       }
     }
     setInterval(applyFrameRot, 150);
