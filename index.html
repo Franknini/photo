@@ -6917,9 +6917,38 @@
         const roll = Math.atan2(eyeDy, eyeDx);
         const faceH = Math.hypot(chin.x - forehead.x, chin.y - forehead.y);
 
+        // 頭部轉向：yaw（左右）、pitch（上下），用臉部關鍵點的深度估算
+        let yaw = 0, pitch = 0;
+        try {
+          const _a = pt(face, 234), _b = pt(face, 454);
+          const iL = (_a.x <= _b.x) ? 234 : 454;
+          const iR = iL === 234 ? 454 : 234;
+          const pL_ = pt(face, iL), pR_ = pt(face, iR);
+          const dxp = Math.max(1, pR_.x - pL_.x);
+          const dxn = Math.abs((face[iR].x || 0) - (face[iL].x || 0)) || 1e-6;
+          const kpx = dxp / dxn;
+          if (typeof face[iL].z === 'number' && typeof face[iR].z === 'number') {
+            yaw = Math.atan2((face[iR].z - face[iL].z) * kpx, dxp);
+            const dyp = Math.max(1, chin.y - forehead.y);
+            pitch = Math.atan2((face[152].z - face[10].z) * kpx, dyp);
+          }
+        } catch (_) {}
+        yaw = Math.max(-1.1, Math.min(1.1, yaw));
+        pitch = Math.max(-0.9, Math.min(0.9, pitch));
+        if (Math.abs(yaw) < 0.05) yaw = 0;
+        if (Math.abs(pitch) < 0.05) pitch = 0;
+        const sYaw = Math.sin(yaw);               // 正值：影像右側離鏡頭較遠
+        const cYaw = Math.max(0.5, Math.cos(yaw));
+        const cPit = Math.max(0.6, Math.cos(pitch));
+
         if (fxId === 'blush_hearts') {
-          const blushR = eyeDist * 0.34;
+          const blushR0 = eyeDist * 0.34;
           [leftCheek, rightCheek].forEach((ck, side) => {
+            const sideK = side === 0 ? 1 + 0.35 * sYaw : 1 - 0.35 * sYaw;
+            const farAmt = side === 0 ? Math.max(0, -sYaw) : Math.max(0, sYaw);
+            ctx.save();
+            ctx.globalAlpha = Math.max(0.12, 1 - 1.6 * farAmt);
+            const blushR = blushR0 * sideK;
             const g = ctx.createRadialGradient(ck.x, ck.y, 0, ck.x, ck.y, blushR);
             g.addColorStop(0, 'rgba(255, 105, 135, 0.56)');
             g.addColorStop(0.55, 'rgba(255, 135, 160, 0.25)');
@@ -6934,6 +6963,7 @@
             drawHeartShape(ctx, ck.x + (side === 0 ? -blushR * 0.25 : blushR * 0.25), ck.y - blushR * 0.25 + bob, eyeDist * 0.16, roll + (side === 0 ? -0.18 : 0.18));
             ctx.fillStyle = 'rgba(255, 220, 232, 0.9)';
             drawHeartShape(ctx, ck.x + (side === 0 ? blushR * 0.22 : -blushR * 0.22), ck.y + blushR * 0.12 - bob * 0.7, eyeDist * 0.10, roll);
+            ctx.restore();
           });
           // Cute nose bridge highlight
           ctx.fillStyle = 'rgba(255, 245, 248, 0.48)';
@@ -6951,6 +6981,7 @@
           ctx.save();
           ctx.translate(topX, topY);
           ctx.rotate(roll);
+          ctx.scale(cYaw, cPit);
 
           // Headband arc
           ctx.strokeStyle = '#292524';
@@ -6963,6 +6994,8 @@
             ctx.save();
             ctx.translate(dir * earSpan * 0.62, -earH * 0.08);
             ctx.rotate(dir * 0.24);
+            const _ds = 1 - 0.3 * sYaw * dir;
+            ctx.scale(_ds, _ds);
             // Outer ear
             ctx.fillStyle = '#292524';
             ctx.beginPath();
@@ -6994,8 +7027,9 @@
               ctx.translate(ck.x, ck.y);
               ctx.rotate(roll + ang * dir);
               ctx.beginPath();
+              const _wl = 1 - 0.3 * sYaw * dir;
               ctx.moveTo(dir * eyeDist * 0.06, (wi - 1) * eyeDist * 0.055);
-              ctx.lineTo(dir * eyeDist * 0.36, (wi - 1) * eyeDist * 0.085);
+              ctx.lineTo(dir * eyeDist * 0.36 * _wl, (wi - 1) * eyeDist * 0.085);
               ctx.stroke();
               ctx.restore();
             });
@@ -7020,8 +7054,44 @@
           ctx.quadraticCurveTo(0, -lensH * 0.32, bridgeW * 0.65, -lensH * 0.15);
           ctx.stroke();
 
+          // 延伸到耳朵的鏡腳
+          const _eA = pt(face, 234), _eB = pt(face, 454);
+          const _ears = (_eA.x <= _eB.x) ? [_eA, _eB] : [_eB, _eA];
+          [-1, 1].forEach((dir, di) => {
+            const ep = _ears[di];
+            const gx = ep.x - midX, gy = ep.y - midY;
+            const ex = gx * Math.cos(-roll) - gy * Math.sin(-roll);
+            const ey = gx * Math.sin(-roll) + gy * Math.cos(-roll);
+            const farAmt = dir === 1 ? Math.max(0, sYaw) : Math.max(0, -sYaw);
+            const alpha = Math.max(0, Math.min(1, 1 - 1.4 * farAmt));
+            if (alpha <= 0.02) return;
+            const sx0 = dir * (bridgeW * 0.5 + lensW * 0.96);
+            const sy0 = -lensH * 0.22;
+            const ex2 = ex + dir * eyeDist * 0.06;
+            const ey2 = ey - eyeDist * 0.04;
+            ctx.save();
+            ctx.globalAlpha = alpha;
+            ctx.lineCap = 'round';
+            ctx.strokeStyle = '#18181b';
+            ctx.lineWidth = Math.max(3, eyeDist * 0.06);
+            ctx.beginPath();
+            ctx.moveTo(sx0, sy0);
+            ctx.quadraticCurveTo((sx0 + ex2) * 0.5, sy0 - lensH * 0.06, ex2, ey2);
+            ctx.stroke();
+            ctx.strokeStyle = 'rgba(245, 158, 11, 0.85)';
+            ctx.lineWidth = Math.max(1.2, eyeDist * 0.016);
+            ctx.beginPath();
+            ctx.moveTo(sx0, sy0);
+            ctx.quadraticCurveTo((sx0 + ex2) * 0.5, sy0 - lensH * 0.06, ex2, ey2);
+            ctx.stroke();
+            ctx.restore();
+          });
+
           [-1, 1].forEach((dir) => {
             const lx = dir * (bridgeW * 0.5 + lensW * 0.5);
+            ctx.save();
+            const _dl = 1 - 0.18 * sYaw * dir;
+            ctx.translate(lx, 0); ctx.scale(_dl, _dl); ctx.translate(-lx, 0);
             const r = lensH * 0.28;
             const x0 = lx - lensW * 0.5, y0 = -lensH * 0.42;
             const grad = ctx.createLinearGradient(x0, y0, x0 + lensW, y0 + lensH);
@@ -7057,6 +7127,7 @@
             ctx.closePath();
             ctx.fill();
             ctx.restore();
+            ctx.restore();
           });
           ctx.restore();
         }
@@ -7070,6 +7141,7 @@
           ctx.save();
           ctx.translate(topX, topY);
           ctx.rotate(roll);
+          ctx.scale(cYaw, cPit);
 
           // Soft contact shadow along the top of the head
           const shGrad = ctx.createRadialGradient(0, 0, cw * 0.06, 0, 0, cw * 0.40);
@@ -9958,31 +10030,39 @@
       const set = (i, x, y) => { face[i] = { x, y }; };
       set(33, 38, 60); set(263, 58, 60); set(1, 48, 70); set(10, 48, 40); set(152, 48, 94);
       set(116, 33, 74); set(345, 63, 74); set(13, 48, 80); set(14, 48, 83); set(61, 42, 81); set(291, 54, 81);
+      set(234, 24, 66); set(454, 72, 66);
+      const S = 3;
       cvs.forEach(cv => {
         const id = cv.dataset.fxicon;
         const ctx = cv.getContext('2d');
-        ctx.clearRect(0, 0, 96, 96);
-        ctx.save();
-        ctx.beginPath(); ctx.arc(48, 48, 46, 0, Math.PI * 2); ctx.clip();
-        ctx.fillStyle = '#57534e'; ctx.fillRect(0, 0, 96, 96);
-        ctx.fillStyle = '#3b2a22';
-        ctx.beginPath(); ctx.ellipse(48, 62, 27, 31, 0, 0, Math.PI * 2); ctx.fill();
-        ctx.fillStyle = '#f3c9a8';
-        ctx.beginPath(); ctx.ellipse(48, 69, 23, 27, 0, 0, Math.PI * 2); ctx.fill();
-        ctx.fillStyle = '#3b2a22';
-        ctx.beginPath(); ctx.ellipse(48, 46, 24, 10, 0, Math.PI, Math.PI * 2); ctx.fill();
-        ctx.fillStyle = '#292524';
-        ctx.beginPath(); ctx.arc(38, 60, 2.4, 0, Math.PI * 2); ctx.arc(58, 60, 2.4, 0, Math.PI * 2); ctx.fill();
-        ctx.strokeStyle = '#b4534a'; ctx.lineWidth = 2; ctx.lineCap = 'round';
-        ctx.beginPath(); ctx.arc(48, 77, 5, 0.15 * Math.PI, 0.85 * Math.PI); ctx.stroke();
-        if (id !== 'none' && typeof drawFaceEffectFrame === 'function') {
-          try { drawFaceEffectFrame(ctx, id, [face], (f, i) => f[i], 0.4, {}); } catch (_) {}
-        }
-        ctx.restore();
+        ctx.clearRect(0, 0, cv.width, cv.height);
         if (id === 'none') {
-          ctx.strokeStyle = 'rgba(250,250,249,.85)'; ctx.lineWidth = 5; ctx.lineCap = 'round';
-          ctx.beginPath(); ctx.arc(48, 48, 36, 0, Math.PI * 2); ctx.moveTo(23, 73); ctx.lineTo(73, 23); ctx.stroke();
+          ctx.strokeStyle = 'rgba(214,211,209,.9)'; ctx.lineWidth = 6; ctx.lineCap = 'round';
+          ctx.beginPath(); ctx.arc(48, 48, 28, 0, Math.PI * 2); ctx.moveTo(28, 68); ctx.lineTo(68, 28); ctx.stroke();
+          return;
         }
+        const tc = document.createElement('canvas');
+        tc.width = 96 * S; tc.height = 96 * S;
+        const tctx = tc.getContext('2d', { willReadFrequently: true });
+        tctx.scale(S, S);
+        if (typeof drawFaceEffectFrame === 'function') {
+          try { drawFaceEffectFrame(tctx, id, [face], (f, i) => f[i], 0.4, {}); } catch (_) {}
+        }
+        let minX = 1e9, minY = 1e9, maxX = -1, maxY = -1;
+        try {
+          const d = tctx.getImageData(0, 0, tc.width, tc.height).data;
+          for (let y = 0; y < tc.height; y++) for (let x = 0; x < tc.width; x++) {
+            if (d[(y * tc.width + x) * 4 + 3] > 40) { if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y; }
+          }
+        } catch (_) {}
+        if (maxX < 0) return;
+        const bw = maxX - minX + 1, bh = maxY - minY + 1;
+        const k = Math.min(78 / bw, 78 / bh);
+        ctx.save();
+        ctx.shadowColor = 'rgba(255,255,255,0.85)';
+        ctx.shadowBlur = 4;
+        ctx.drawImage(tc, minX, minY, bw, bh, (96 - bw * k) / 2, (96 - bh * k) / 2, bw * k, bh * k);
+        ctx.restore();
       });
     };
     [0, 600, 1800].forEach(ms => setTimeout(() => { if (window.__drawFxIcons) window.__drawFxIcons(); }, ms));
