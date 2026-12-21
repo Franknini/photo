@@ -5144,18 +5144,18 @@
         const track = state.stream.getVideoTracks()[0];
         if (!track || typeof track.getCapabilities !== 'function' || typeof track.applyConstraints !== 'function') return;
         const caps = track.getCapabilities() || {};
-        if (!caps.pointsOfInterest && window.__softFocus && window.__softFocus(track, caps, nx, ny)) return;
+        if (!caps.pointsOfInterest && window.__softFocus && window.__softFocus(track, caps, nx, ny)) { if (window.__afNotify) window.__afNotify('soft'); return; }
         const adv = {};
         if (Array.isArray(caps.focusMode)) {
           if (caps.focusMode.includes('single-shot')) adv.focusMode = 'single-shot';
           else if (caps.focusMode.includes('continuous')) adv.focusMode = 'continuous';
         }
-        if (caps.pointsOfInterest) {
-          adv.pointsOfInterest = [{ x: Math.max(0, Math.min(1, nx)), y: Math.max(0, Math.min(1, ny)) }];
-        }
+        // 不論能力清單有沒有列出，都嘗試送出對焦點（不支援時會被忽略）
+        adv.pointsOfInterest = [{ x: Math.max(0, Math.min(1, nx)), y: Math.max(0, Math.min(1, ny)) }];
         if (Object.keys(adv).length > 0) {
           track.applyConstraints({ advanced: [adv] }).catch(() => {});
         }
+        if (window.__afNotify) window.__afNotify(caps.pointsOfInterest ? 'native' : 'none');
       } catch (_) {}
     }
 
@@ -10057,24 +10057,34 @@
     function mapObj(o) {
       if (o.__ox === undefined) { o.__ox = o.clientX; o.__oy = o.clientY; }
       const m = mapPt(o.__ox, o.__oy);
+      if (layersF && o.target && o.target.closest && o.target.closest('.crop-handle')) {
+        const st = document.getElementById('stageWrapper');
+        const r = st.getBoundingClientRect();
+        const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+        const k = window.__stageK || 1, a = (state._stageD || 0) * Math.PI / 180;
+        const vx = (m[0] - cx) / k, vy = (m[1] - cy) / k;
+        m[0] = cx + vx * Math.cos(a) + vy * Math.sin(a);
+        m[1] = cy - vx * Math.sin(a) + vy * Math.cos(a);
+      }
       defP(o, 'clientX', m[0]); defP(o, 'clientY', m[1]);
       defP(o, 'pageX', m[0]); defP(o, 'pageY', m[1]);
       defP(o, 'x', m[0]); defP(o, 'y', m[1]);
     }
     ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'mousedown', 'mousemove', 'mouseup', 'click', 'dblclick'].forEach(t => {
-      window.addEventListener(t, e => { if (comp) mapObj(e); }, true);
+      window.addEventListener(t, e => { if (comp || layersF) mapObj(e); }, true);
     });
     ['touchstart', 'touchmove', 'touchend', 'touchcancel'].forEach(t => {
       window.addEventListener(t, e => {
-        if (!comp) return;
+        if (!comp && !layersF) return;
         [e.touches, e.changedTouches, e.targetTouches].forEach(list => { if (list) for (const tc of list) mapObj(tc); });
       }, true);
     }, { passive: true });
     let layersF = false;
-    const LAYER_SET = new Set(['glCanvas', 'fxOverlayCanvas', 'boothCellHighlightLayer', 'globalPolaroidFrame', 'polaroidEditDevOverlay', 'polaroidLiveOverlay']);
+    const LAYER_SET = new Set(['glCanvas', 'fxOverlayCanvas', 'boothCellHighlightLayer', 'globalPolaroidFrame', 'polaroidEditDevOverlay', 'polaroidLiveOverlay', 'cropOverlay']);
+    const cropOvEl = document.getElementById('cropOverlay');
     const _gbcr = Element.prototype.getBoundingClientRect;
     Element.prototype.getBoundingClientRect = function () {
-      if (layersF && this.id && LAYER_SET.has(this.id)) {
+      if (layersF && ((this.id && LAYER_SET.has(this.id)) || (cropOvEl && cropOvEl.contains(this)))) {
         const st = document.getElementById('stageWrapper');
         const fs = st.getBoundingClientRect();
         let x = 0, y = 0, el = this;
@@ -10362,7 +10372,7 @@
     }
 
     // ---------- 預覽畫面轉向 ----------
-    const LAYERS = ['glCanvas', 'fxOverlayCanvas', 'boothCellHighlightLayer', 'globalPolaroidFrame', 'polaroidEditDevOverlay', 'polaroidLiveOverlay'];
+    const LAYERS = ['glCanvas', 'fxOverlayCanvas', 'boothCellHighlightLayer', 'globalPolaroidFrame', 'polaroidEditDevOverlay', 'polaroidLiveOverlay', 'cropOverlay'];
     const RESET = ['position', 'left', 'top', 'width', 'height', 'maxWidth', 'maxHeight', 'translate', 'rotate', 'scale', 'transformOrigin'];
     const norm90 = d => { d = ((d % 360) + 360) % 360; return d === 270 ? -90 : (d === 180 ? 180 : d); };
     window.__stageD = () => state._stageD || 0;
@@ -10374,6 +10384,11 @@
       const dev = state.devRot || 0;
       let mode = 'none', d = 0;
       if (framed && dev && !(state.mode === 'review' && state.isEditingCompletedStrip)) { mode = 'F'; d = dev; }
+      else if (!framed && (state.mode === 'review' || state.mode === 'image') && state.frameMode === 'none' && state.ratio === 'free' && !state.isEditingCompletedStrip) {
+        const base0 = state.mode === 'review' ? (state._base || 0) : 0;
+        d = norm90(dev - base0);
+        if (d) mode = 'F';
+      }
       else if (!framed && (state.mode === 'review' || state.mode === 'image') && state.frameMode === 'none' && state.ratio !== 'free' && !state.isEditingCompletedStrip) {
         const base = state.mode === 'review' ? (state._base || 0) : 0;
         d = norm90(dev - base);
@@ -10461,6 +10476,16 @@
     };
     window.__holdEnd = function () { window.__holding = false; };
 
+    // ---------- 對焦方式提示（每種只提示一次） ----------
+    const afSeen = {};
+    window.__afNotify = function (kind) {
+      if (afSeen[kind]) return; afSeen[kind] = true;
+      const msg = kind === 'soft' ? '此手機不支援指定位置對焦，改用掃描方式對焦（約兩秒）'
+        : kind === 'native' ? '使用手機原生的指定位置對焦'
+        : '此瀏覽器不支援指定位置對焦，只能重新自動對焦';
+      try { showToast(msg); } catch (_) {}
+    };
+
     // ---------- 軟體對焦：瀏覽器不支援點選對焦時，用對比度掃描找最清楚的焦距 ----------
     let afBusy = false;
     window.__softFocus = function (track, caps, nx, ny) {
@@ -10475,7 +10500,7 @@
           const sctx = sc.getContext('2d', { willReadFrequently: true });
           const score = () => {
             const vw = videoEl.videoWidth, vh = videoEl.videoHeight;
-            const rw = vw * 0.22, rh = vh * 0.22;
+            const rw = vw * 0.28, rh = vh * 0.28;
             const sx = Math.max(0, Math.min(vw - rw, nx * vw - rw / 2));
             const sy = Math.max(0, Math.min(vh - rh, ny * vh - rh / 2));
             sctx.drawImage(videoEl, sx, sy, rw, rh, 0, 0, 48, 48);
@@ -10492,12 +10517,12 @@
           };
           const setD = async d => {
             await track.applyConstraints({ advanced: [{ focusMode: 'manual', focusDistance: d }] });
-            await new Promise(r => setTimeout(r, 170));
+            await new Promise(r => setTimeout(r, 200));
           };
-          const N = 9;
+          const N = 11;
           let best = min, bs = -1;
           for (let i = 0; i < N && !window.__afCancel; i++) {
-            const d = min + (max - min) * i / (N - 1);
+            const d = (min > 0 && max / min > 4) ? min * Math.pow(max / min, i / (N - 1)) : min + (max - min) * i / (N - 1);
             await setD(d);
             const sc1 = score();
             if (sc1 > bs) { bs = sc1; best = d; }
@@ -10505,7 +10530,8 @@
           const step = (max - min) / (N - 1);
           for (const off of [-0.5, 0.5, -0.25, 0.25]) {
             if (window.__afCancel) break;
-            const d = Math.max(min, Math.min(max, best + off * step));
+            const lg = (min > 0 && max / min > 4);
+            const d = Math.max(min, Math.min(max, lg ? best * Math.pow(max / min, off / (N - 1)) : best + off * step));
             await setD(d);
             const sc2 = score();
             if (sc2 > bs) { bs = sc2; best = d; }
