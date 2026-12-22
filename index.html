@@ -130,7 +130,7 @@
     body[data-rot="-90"] select { rotate: 180deg; }
     body[data-strip-rot] #boothCellHighlightLayer { display: none !important; }
     /* 邊框卡片上的字跟著卡片一起轉，不另外轉 */
-    body[data-rot] #polaroidLiveOverlay :is(.rt-w, .rt-c, .rt-l) { display: contents !important; rotate: none !important; }
+    body[data-rot] :is(#polaroidLiveOverlay, #polaroidEditDevOverlay) :is(.rt-w, .rt-c, .rt-l) { display: contents !important; rotate: none !important; writing-mode: horizontal-tb !important; text-orientation: mixed !important; }
     body[data-rot] #polaroidLiveOverlay svg { rotate: none !important; }
     .cd-num { font-size: 84px; font-weight: 800; line-height: 1; color: #fde68a; text-shadow: 0 4px 24px rgba(0,0,0,.55); font-variant-numeric: tabular-nums; }
     .cd-pop { animation: cdpop .55s ease-out; }
@@ -746,6 +746,13 @@
             <button id="uiRotBtn" type="button" class="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-amber-100 text-stone-900 transition shrink-0">自動</button>
           </div>
           <div class="px-3.5 py-2.5 flex items-center justify-between gap-2">
+            <span class="text-stone-100 text-[13px] shrink-0">快門倒數</span>
+            <select id="uiShutterDelaySelect" class="bg-stone-800 text-stone-100 border border-white/15 rounded-lg px-2 py-1 text-xs outline-none focus:border-amber-200">
+              <option value="0">0 秒</option><option value="1">1 秒</option><option value="2">2 秒</option><option value="3">3 秒</option>
+              <option value="5">5 秒</option><option value="7">7 秒</option><option value="10">10 秒</option>
+            </select>
+          </div>
+          <div class="px-3.5 py-2.5 flex items-center justify-between gap-2">
             <span class="text-stone-100 text-[13px] shrink-0">全螢幕</span>
             <button id="uiFullscreenBtn" type="button" class="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-stone-800 text-stone-100 border border-white/15 transition shrink-0">進入全螢幕</button>
           </div>
@@ -767,6 +774,8 @@
                 <option value="2">2 秒</option>
                 <option value="3">3 秒</option>
                 <option value="5">5 秒</option>
+                <option value="7">7 秒</option>
+                <option value="10">10 秒</option>
               </select>
             </div>
           </div>
@@ -5739,7 +5748,7 @@
           soundEnabled: typeof parsed.soundEnabled === 'boolean' ? parsed.soundEnabled : true,
           soundVolume: typeof parsed.soundVolume === 'number' ? Math.max(0, Math.min(100, parsed.soundVolume)) : 80,
           gestureMode: ['none', 'Thumb_Up', 'Victory', 'Open_Palm', 'Closed_Fist'].includes(parsed.gestureMode) ? parsed.gestureMode : 'none',
-          gestureDelaySec: [0, 1, 2, 3, 5].includes(Number(parsed.gestureDelaySec)) ? Number(parsed.gestureDelaySec) : 3,
+          gestureDelaySec: [0, 1, 2, 3, 5, 7, 10].includes(Number(parsed.gestureDelaySec)) ? Number(parsed.gestureDelaySec) : 3,
           shadowGlobalMode: ['custom', 'all_auto', 'all_off'].includes(parsed.shadowGlobalMode) ? parsed.shadowGlobalMode : 'custom',
           tapMode: ['focus', 'meter'].includes(parsed.tapMode) ? parsed.tapMode : 'focus',
           polaroidShotCount: (typeof parsed.polaroidShotCount === 'number' && parsed.polaroidShotCount >= 0) ? Math.floor(parsed.polaroidShotCount) : 0,
@@ -7007,7 +7016,7 @@
           const _nose = pt(face, 1), _a2 = pt(face, 234), _b2 = pt(face, 454);
           const _lx = Math.min(_a2.x, _b2.x), _rx = Math.max(_a2.x, _b2.x);
           const _dl = Math.max(1, _nose.x - _lx), _dr = Math.max(1, _rx - _nose.x);
-          const y2 = Math.asin(Math.max(-1, Math.min(1, 1.5 * (_dl - _dr) / (_dl + _dr))));
+          const y2 = Math.asin(Math.max(-1, Math.min(1, 1.0 * (_dl - _dr) / (_dl + _dr))));
           // 鼻子靠近右側 => 臉轉向影像右側（右側離鏡頭較遠）=> yaw 為正
           const y2s = y2;
           if (Math.abs(y2s) > Math.abs(yaw)) yaw = y2s;
@@ -7131,10 +7140,10 @@
           const ang = Math.atan2(B.c.y - A.c.y, B.c.x - A.c.x);
           const ux = Math.cos(ang), uy = Math.sin(ang);
           const px = -uy, py = ux;                      // 垂直方向（向下）
-          const fullEye = eyeDist / Math.max(0.5, cYaw);
+          const fullEye = Math.min(faceH * 0.5, eyeDist / Math.max(0.8, cYaw));
           const baseH = fullEye * 0.42;
           const lensS = [1 + 0.12 * sYaw, 1 - 0.12 * sYaw];
-          const lens = [A, B].map((E, k) => ({ c: E.c, w: Math.max(baseH * 0.45, E.w * 1.9) * lensS[k], h: baseH * lensS[k] }));
+          const lens = [A, B].map((E, k) => ({ c: E.c, w: Math.min(baseH * 1.3, Math.max(baseH * 0.45, E.w * 1.9)) * lensS[k], h: baseH * lensS[k] }));
           const lw = Math.max(2, fullEye * 0.035);
           const sideSgn = [-1, 1];
 
@@ -7229,7 +7238,6 @@
           ctx.save();
           ctx.translate(topX, topY);
           ctx.rotate(roll);
-          ctx.scale(cYaw, cPit);
 
           // Soft contact shadow along the top of the head
           const shGrad = ctx.createRadialGradient(0, 0, cw * 0.06, 0, 0, cw * 0.40);
@@ -9598,7 +9606,8 @@
             if (state.frameMode === 'booth') {
               captureBoothShotNow();
             } else if (shutterBtnEl) {
-              shutterBtnEl.click();
+              window.__noShutterDelay = true;
+              try { shutterBtnEl.click(); } finally { window.__noShutterDelay = false; }
             }
           };
           if (delay <= 0) {
@@ -10489,7 +10498,12 @@
     afHint.className = 'hidden absolute left-1/2 -translate-x-1/2 top-3 z-30 px-3 py-1.5 rounded-full bg-stone-950/85 border border-white/15 text-amber-100 text-[12px] font-medium pointer-events-none whitespace-nowrap';
     if (st0) st0.appendChild(afHint);
     window.__afHint = msg => { afHint.textContent = msg; afHint.classList.remove('hidden'); };
-    window.__afHintHide = () => afHint.classList.add('hidden');
+    const roiThumb = document.createElement('canvas');
+    roiThumb.id = 'afRoiThumb'; roiThumb.width = 64; roiThumb.height = 64;
+    roiThumb.className = 'hidden absolute left-1/2 -translate-x-1/2 top-12 z-30 rounded-lg border border-amber-200/70 pointer-events-none';
+    roiThumb.style.cssText = 'width:64px;height:64px;';
+    if (st0) st0.appendChild(roiThumb);
+    window.__afHintHide = () => { afHint.classList.add('hidden'); roiThumb.classList.add('hidden'); };
     window.__afNotify = function (kind) {
       window.__afHint(kind === 'soft' ? '對焦：掃描中…（約兩秒）'
         : kind === 'native' ? '已對焦（手機原生指定位置對焦）'
@@ -10519,52 +10533,104 @@
         try {
           const min = caps.focusDistance.min, max = caps.focusDistance.max;
           if (!(max > min)) return;
-          const sc = document.createElement('canvas'); sc.width = 48; sc.height = 48;
+          const SZ = 64;
+          const sc = document.createElement('canvas'); sc.width = SZ; sc.height = SZ;
           const sctx = sc.getContext('2d', { willReadFrequently: true });
-          const score = () => {
+          const thumb = document.getElementById('afRoiThumb');
+          const tctx = thumb ? thumb.getContext('2d') : null;
+          if (thumb) thumb.classList.remove('hidden');
+          const frames = async n => {
+            for (let i = 0; i < n; i++) {
+              await new Promise(r => (videoEl.requestVideoFrameCallback ? videoEl.requestVideoFrameCallback(() => r()) : setTimeout(r, 40)));
+            }
+          };
+          // 量測你點的位置附近的清晰度（梯度能量）；同時把量測範圍畫在縮圖上，方便確認量到的是不是你點的目標
+          const measure = () => {
             const vw = videoEl.videoWidth, vh = videoEl.videoHeight;
-            const rw = vw * 0.28, rh = vh * 0.28;
-            const sx = Math.max(0, Math.min(vw - rw, nx * vw - rw / 2));
-            const sy = Math.max(0, Math.min(vh - rh, ny * vh - rh / 2));
-            sctx.drawImage(videoEl, sx, sy, rw, rh, 0, 0, 48, 48);
-            const d = sctx.getImageData(0, 0, 48, 48).data;
+            const side = Math.min(vw, vh) * 0.26;
+            const sx = Math.max(0, Math.min(vw - side, nx * vw - side / 2));
+            const sy = Math.max(0, Math.min(vh - side, ny * vh - side / 2));
+            sctx.drawImage(videoEl, sx, sy, side, side, 0, 0, SZ, SZ);
+            if (tctx) tctx.drawImage(sc, 0, 0);
+            const d = sctx.getImageData(0, 0, SZ, SZ).data;
             let e = 0;
-            for (let y = 0; y < 47; y++) for (let x = 0; x < 47; x++) {
-              const i = (y * 48 + x) * 4, j = i + 4, k = i + 192;
-              const g0 = d[i] * 0.3 + d[i + 1] * 0.59 + d[i + 2] * 0.11;
-              const gx = d[j] * 0.3 + d[j + 1] * 0.59 + d[j + 2] * 0.11 - g0;
-              const gy = d[k] * 0.3 + d[k + 1] * 0.59 + d[k + 2] * 0.11 - g0;
+            for (let y = 0; y < SZ - 1; y++) for (let x = 0; x < SZ - 1; x++) {
+              const a = (y * SZ + x) * 4, b = a + 4, c = a + SZ * 4;
+              const g0 = d[a] * 0.3 + d[a + 1] * 0.59 + d[a + 2] * 0.11;
+              const gx = d[b] * 0.3 + d[b + 1] * 0.59 + d[b + 2] * 0.11 - g0;
+              const gy = d[c] * 0.3 + d[c + 1] * 0.59 + d[c + 2] * 0.11 - g0;
               e += gx * gx + gy * gy;
             }
             return e;
           };
           const setD = async d => {
             await track.applyConstraints({ advanced: [{ focusMode: 'manual', focusDistance: d }] });
-            await new Promise(r => setTimeout(r, 200));
+            await new Promise(r => setTimeout(r, 240));   // 等鏡頭馬達移到位
+            await frames(2);                               // 再等新的畫面
           };
-          const N = 11;
-          let best = min, bs = -1;
+          const sample = async () => {                     // 取三張畫面的平均，降低雜訊
+            let e = 0;
+            for (let i = 0; i < 3; i++) { await frames(1); e += measure(); }
+            return e / 3;
+          };
+          const lg = (min > 0 && max / min > 4);
+          const at = t => lg ? min * Math.pow(max / min, t) : min + (max - min) * t;
+          const N = 9;
+          let bestT = 0, bs = -1;
           for (let i = 0; i < N && !window.__afCancel; i++) {
-            const d = (min > 0 && max / min > 4) ? min * Math.pow(max / min, i / (N - 1)) : min + (max - min) * i / (N - 1);
-            await setD(d);
-            const sc1 = score();
-            if (sc1 > bs) { bs = sc1; best = d; }
+            const t = i / (N - 1);
+            await setD(at(t));
+            const sc1 = await sample();
+            if (sc1 > bs) { bs = sc1; bestT = t; }
           }
-          const step = (max - min) / (N - 1);
-          for (const off of [-0.5, 0.5, -0.25, 0.25]) {
-            if (window.__afCancel) break;
-            const lg = (min > 0 && max / min > 4);
-            const d = Math.max(min, Math.min(max, lg ? best * Math.pow(max / min, off / (N - 1)) : best + off * step));
-            await setD(d);
-            const sc2 = score();
-            if (sc2 > bs) { bs = sc2; best = d; }
+          // 在最佳點左右再細掃
+          const lo = Math.max(0, bestT - 1 / (N - 1)), hi = Math.min(1, bestT + 1 / (N - 1));
+          for (let i = 0; i <= 4 && !window.__afCancel; i++) {
+            const t = lo + (hi - lo) * i / 4;
+            await setD(at(t));
+            const sc2 = await sample();
+            if (sc2 > bs) { bs = sc2; bestT = t; }
           }
-          if (!window.__afCancel) { await setD(best); if (window.__afHint) window.__afHint('已對焦（掃描法）'); }
+          if (!window.__afCancel) {
+            await setD(at(bestT));                         // 鎖定在最清楚的焦距（按「取消」才會恢復自動對焦）
+            if (window.__afHint) window.__afHint('已對焦並鎖定（掃描法）');
+          }
         } catch (_) {}
         finally { afBusy = false; }
       })();
       return true;
     };
+
+    // ---------- 快門倒數（設定可選 0、1、2、3、5、7、10 秒） ----------
+    prefs.shutterDelay = [0, 1, 2, 3, 5, 7, 10].includes(Number(prefs.shutterDelay)) ? Number(prefs.shutterDelay) : 0;
+    const sdSel = $('uiShutterDelaySelect');
+    if (sdSel) {
+      sdSel.value = String(prefs.shutterDelay);
+      sdSel.addEventListener('change', () => { prefs.shutterDelay = Number(sdSel.value) || 0; savePrefs(); });
+    }
+    let shutterTimer = null;
+    function cancelShutterCountdown() {
+      if (shutterTimer) { clearInterval(shutterTimer); shutterTimer = null; }
+      const ov = $('boothCountdownOverlay'); if (ov) ov.classList.add('hidden');
+    }
+    shutterBtnEl.addEventListener('click', e => {
+      if (window.__noShutterDelay) return;
+      if (shutterTimer) { e.stopImmediatePropagation(); e.preventDefault(); cancelShutterCountdown(); return; }
+      if (prefs.shutterDelay <= 0) return;
+      if (state.mode === 'review' || state.mode === 'image' || state.frameMode === 'booth') return;
+      e.stopImmediatePropagation(); e.preventDefault();
+      let rem = prefs.shutterDelay;
+      const num = $('boothCountdownNum'), ov = $('boothCountdownOverlay');
+      num.textContent = rem; ov.classList.remove('hidden');
+      shutterTimer = setInterval(() => {
+        rem -= 1;
+        if (rem <= 0) {
+          cancelShutterCountdown();
+          window.__noShutterDelay = true;
+          try { shutterBtnEl.click(); } finally { window.__noShutterDelay = false; }
+        } else num.textContent = rem;
+      }, 1000);
+    }, true);
 
     // ---------- 倒數動畫、禁止縮放、下一步按鈕 ----------
     const cdn = $('boothCountdownNum');
