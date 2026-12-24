@@ -7255,7 +7255,13 @@
             [[0.02, 0.36, -0.86, -0.52], [0.52, 0.70, -0.36, -0.18]].forEach(st => {
               const q0 = proj(L.cx + st[0] * HW, LCY - 1.1 * HH, FD), q1 = proj(L.cx + st[1] * HW, LCY - 1.1 * HH, FD);
               const q2 = proj(L.cx + st[3] * HW, LCY + 1.1 * HH, FD), q3 = proj(L.cx + st[2] * HW, LCY + 1.1 * HH, FD);
-              ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
+              // 柔和反光：上方較亮、往下淡出，像鏡面映出天光
+              const top = st[1] - st[0] > 0.25 ? 0.38 : 0.26;
+              const gr = ctx.createLinearGradient(q0.x, q0.y, q3.x, q3.y);
+              gr.addColorStop(0, 'rgba(255, 255, 255, ' + top + ')');
+              gr.addColorStop(0.55, 'rgba(235, 240, 248, ' + (top * 0.55).toFixed(2) + ')');
+              gr.addColorStop(1, 'rgba(255, 255, 255, 0)');
+              ctx.fillStyle = gr;
               tracePath([q0, q1, q2, q3]);
               ctx.fill();
             });
