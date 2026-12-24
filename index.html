@@ -7195,6 +7195,12 @@
             return { x: M.x + px * ca - py * sa, y: M.y + px * sa + py * ca, d: d2 };
           };
           const FD = -0.10;                       // 鏡框所在深度（比眼睛更靠近鏡頭）
+          {
+            // 對齊鼻樑：把鏡架中央的鼻橋固定在鼻樑關鍵點上，轉頭時跟著鼻子走
+            const nose = pt(face, 168), q = proj(0, -0.05, FD);
+            M.x += nose.x - q.x;
+            M.y += nose.y - q.y;
+          }
           const lw = Math.max(2, S * 0.032);
           const farAlpha = (side) => {            // side: -1 左、+1 右；遠側的鏡腳被頭擋住
             const far = side === 1 ? sinY : -sinY;
