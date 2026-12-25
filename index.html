@@ -10065,6 +10065,11 @@
         return;
       }
 
+      if (!ai.shooting && state.mode === 'camera' && state.portrait.mode && pmActive() && (state.captureMode === 'quick' || state.frameMode === 'polaroid')) {
+        if (!seg.hold) aiShutter();
+        return;
+      }
+
       flashOverlay.classList.remove('flash-active');
       void flashOverlay.offsetWidth;
       flashOverlay.classList.add('flash-active');
@@ -10427,7 +10432,7 @@
     }
     // 即時拍照：用快門當下那一格重算高品質遮罩並重畫，再讓呼叫端讀畫布
     function pmRefineForCapture() {
-      if (!seg.model || state.mode !== 'camera' || !pmActive()) return;
+      if (seg.hold || !seg.model || state.mode !== 'camera' || !pmActive()) return;
       try {
         segHQ(getActiveSourceDimensions());
         seg.hold = true;
@@ -10435,6 +10440,176 @@
         render(performance.now());
       } catch (e) { console.warn('HQ mask failed:', e); }
       seg.hold = false;
+    }
+
+    // ---------- 成品用的強化 AI（ORMBG，Apache-2.0，約 44 MB，第一次使用才下載）----------
+    const AI_ORT = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/';
+    const AI_MODEL = 'https://huggingface.co/onnx-community/ormbg-ONNX/resolve/main/onnx/model_quantized.onnx';
+    const AI_SIZE = 1024;
+    const ai = { worker: null, busy: null, ui: null };
+
+    function aiWorkerMain() {
+      let session = null;
+      self.onmessage = async e => {
+        const { ort_url, model_url, size, data } = e.data;
+        try {
+          if (!session) {
+            importScripts(ort_url + 'ort.wasm.min.js');
+            ort.env.wasm.wasmPaths = ort_url;
+            ort.env.wasm.numThreads = 1;
+            let cache = null, res = null;
+            try { cache = await caches.open('portrait-ai-v1'); res = await cache.match(model_url); } catch (_) { }
+            let buf;
+            if (res) buf = await res.arrayBuffer();
+            else {
+              res = await fetch(model_url);
+              if (!res.ok) throw new Error('HTTP ' + res.status);
+              const total = Number(res.headers.get('content-length')) || 44e6;
+              const reader = res.body.getReader(), parts = [];
+              let got = 0;
+              for (;;) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                parts.push(value);
+                got += value.length;
+                self.postMessage({ progress: Math.min(99, Math.round(got / total * 100)) });
+              }
+              const blob = new Blob(parts);
+              try { if (cache) await cache.put(model_url, new Response(blob)); } catch (_) { }
+              buf = await blob.arrayBuffer();
+            }
+            self.postMessage({ stage: 'run' });
+            session = await ort.InferenceSession.create(buf, { executionProviders: ['wasm'] });
+          }
+          self.postMessage({ stage: 'run' });
+          const out = await session.run({ [session.inputNames[0]]: new ort.Tensor('float32', data, [1, 3, size, size]) });
+          const m = out[session.outputNames[0]].data, bytes = new Uint8Array(size * size);
+          for (let i = 0; i < bytes.length; i++) bytes[i] = Math.max(0, Math.min(1, (m[i] - 0.08) / 0.84)) * 255; // 去掉淡淡的雜點
+          self.postMessage({ bytes }, [bytes.buffer]);
+        } catch (err) {
+          self.postMessage({ error: String(err && err.message || err) });
+        }
+      };
+    }
+
+    function aiOverlay(text) {
+      if (!ai.ui) {
+        const d = document.createElement('div');
+        d.id = 'portraitAiOverlay';
+        d.className = 'hidden fixed inset-0 z-[90] flex flex-col items-center justify-center gap-3 bg-black/70';
+        d.innerHTML = `<div class="w-10 h-10 rounded-full border-4 border-white/20 border-t-amber-200 animate-spin"></div>
+          <div data-role="text" class="text-sm text-stone-100"></div>
+          <button type="button" data-role="skip" class="mt-2 px-4 py-1.5 rounded-full bg-stone-800 text-stone-300 text-xs">略過，用簡易分割</button>`;
+        document.body.appendChild(d);
+        ai.ui = d;
+      }
+      ai.ui.classList.toggle('hidden', text === null);
+      if (text !== null) ai.ui.querySelector('[data-role="text"]').textContent = text;
+    }
+
+    // 回傳 1024×1024 遮罩；略過或失敗回傳 null
+    function aiSegment(el) {
+      if (ai.busy) return ai.busy;
+      const cv = document.createElement('canvas');
+      cv.width = cv.height = AI_SIZE;
+      const cx = cv.getContext('2d', { willReadFrequently: true });
+      cx.drawImage(el, 0, 0, AI_SIZE, AI_SIZE);
+      const d = cx.getImageData(0, 0, AI_SIZE, AI_SIZE).data, n = AI_SIZE * AI_SIZE, data = new Float32Array(3 * n);
+      for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) data[c * n + i] = d[i * 4 + c] / 255;
+      aiOverlay('AI 精細分割中…');
+      ai.busy = new Promise(resolve => {
+        let timer = null;
+        const finish = (bytes, failed) => {
+          clearTimeout(timer);
+          if (failed) {
+            if (ai.worker) ai.worker.terminate();
+            ai.worker = null;
+            showToast('AI 精細分割失敗，改用簡易分割');
+          }
+          ai.busy = null;
+          aiOverlay(null);
+          resolve(bytes);
+        };
+        try {
+          if (!ai.worker) ai.worker = new Worker(URL.createObjectURL(new Blob([`(${aiWorkerMain})()`], { type: 'text/javascript' })));
+          ai.worker.onmessage = e => {
+            const m = e.data;
+            if (m.progress != null) aiOverlay(`第一次使用，下載 AI 模型 ${m.progress}%`);
+            else if (m.stage === 'run') aiOverlay('AI 精細分割中…');
+            else if (m.bytes) finish(m.bytes);
+            else { console.warn('AI segment:', m.error); finish(null, true); }
+          };
+          ai.worker.onerror = e => { console.warn('AI worker:', e.message); finish(null, true); };
+          timer = setTimeout(() => finish(null, true), 180000);
+          aiOverlay('AI 精細分割中…');
+          ai.ui.querySelector('[data-role="skip"]').onclick = () => finish(null);
+          ai.worker.postMessage({ ort_url: AI_ORT, model_url: AI_MODEL, size: AI_SIZE, data }, [data.buffer]);
+        } catch (e) { console.warn('AI start failed:', e); finish(null, true); }
+      });
+      return ai.busy;
+    }
+    // 只保留主要人物區塊（含周圍一點），清掉遠處的零星雜點與誤判物件
+    function aiClean(bytes) {
+      const n = 256, step = AI_SIZE / n, on = new Uint8Array(n * n), label = new Int32Array(n * n), sizes = [0];
+      for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) on[y * n + x] = bytes[y * step * AI_SIZE + x * step] > 127 ? 1 : 0;
+      const stack = [];
+      for (let i = 0; i < n * n; i++) {
+        if (!on[i] || label[i]) continue;
+        const id = sizes.length;
+        let area = 0;
+        label[i] = id; stack.push(i);
+        while (stack.length) {
+          const k = stack.pop(), x = k % n;
+          area++;
+          for (const j of [k - n, k + n, x > 0 ? k - 1 : -1, x < n - 1 ? k + 1 : -1])
+            if (j >= 0 && j < n * n && on[j] && !label[j]) { label[j] = id; stack.push(j); }
+        }
+        sizes.push(area);
+      }
+      const min = Math.max(20, Math.max(...sizes) * 0.15), keep = new Uint8Array(n * n), R = 4;
+      for (let i = 0; i < n * n; i++) {
+        if (!label[i] || sizes[label[i]] < min) continue;
+        const x = i % n, y = (i / n) | 0;
+        for (let v = Math.max(0, y - R); v <= Math.min(n - 1, y + R); v++) keep.fill(1, v * n + Math.max(0, x - R), v * n + Math.min(n - 1, x + R) + 1);
+      }
+      for (let y = 0; y < AI_SIZE; y++) for (let x = 0; x < AI_SIZE; x++)
+        if (!keep[((y / step) | 0) * n + ((x / step) | 0)]) bytes[y * AI_SIZE + x] = 0;
+      return bytes;
+    }
+    function aiApply(bytes) {
+      if (!bytes) return;
+      bytes = aiClean(bytes);
+      let count = 0;
+      for (let i = 0; i < bytes.length; i += 4) if (bytes[i] > 127) count++;
+      seg.person = count / (bytes.length / 4) >= 0.001;
+      segUpload(seg.person ? bytes : new Uint8Array(bytes.length), AI_SIZE, AI_SIZE);
+      seg.done = true;
+      seg.shown = seg.person;
+      segPill();
+    }
+    // 匯入／精修／拍貼確認：先用簡易遮罩顯示，再換成 AI 結果
+    async function aiStill(src) {
+      const key = seg.key, el = seg.el;
+      const bytes = await aiSegment(src.el);
+      if (seg.key === key && seg.el === el) aiApply(bytes);
+    }
+    // 快速拍照／拍立得：定住當下畫面，算完 AI 再真正拍下
+    async function aiShutter() {
+      seg.hold = true;
+      videoEl.pause();
+      try {
+        aiApply(await aiSegment(getActiveSourceDimensions().el));
+        cancelAnimationFrame(rafId);
+        render(performance.now());
+        ai.shooting = true;
+        window.__noShutterDelay = true; // 延遲倒數已經跑過了
+        shutterBtnEl.click();
+      } finally {
+        ai.shooting = false;
+        window.__noShutterDelay = false;
+        seg.hold = false;
+        videoEl.play().catch(() => { });
+      }
     }
 
     // 每次 render 呼叫一次；state._segRan 讓同一幀不再跑人臉／手勢
@@ -10457,7 +10632,7 @@
       seg.lastRun = nowMs;
       state._segRan = true;
       try {
-        if (!live) { segHQ(src); return; }
+        if (!live) { segHQ(src); if (state.mode !== 'demo') aiStill(src); return; }
         seg.input.getContext('2d').drawImage(src.el, 0, 0, 256, 256);
         seg.lastTs = Math.max(seg.lastTs + 1, Math.round(performance.now()));
         seg.model.segmentForVideo(seg.input, seg.lastTs, res => segResult(res, false));
