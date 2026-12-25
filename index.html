@@ -145,6 +145,16 @@
     body[data-rot="-90"] #redoEditBtn { left: 0.75rem !important; bottom: 3.25rem !important; top: auto !important; right: auto !important; }
     body[data-rot="180"] #redoEditBtn { right: 3.25rem !important; bottom: 0.75rem !important; top: auto !important; left: auto !important; }
     body.af-done #focusReticle, body.af-done #meterReticle { opacity: 0.35 !important; transition: opacity .25s; }
+    /* 拍貼確認：上下留位置給標題與按鈕，中間照片可縮放拖移 */
+    body.booth-pending main { margin-top: 2.25rem; margin-bottom: 3.25rem; overflow: visible; }
+    body.booth-pending #stageWrapper { overflow: visible; }
+    body.booth-pending #boothConfirmOverlay { top: -2.25rem; bottom: -3.25rem; }
+    body.booth-pending #boothHud { display: none; }
+    /* 按鈕文字會被拆成 span 並在按住時替換；讓觸控目標固定是按鈕本身，放開事件才不會遺失 */
+    #compareBtn *, #ratioToggleBtn *, .ratio-btn * { pointer-events: none; }
+    .ratio-btn { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+    #ratioToggleBtn { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+    #ratioToggleBtn.ratio-free { border: 1.5px dashed #fcd34d; color: #fde68a; background-color: rgba(120, 83, 9, 0.35); }
   </style>
 </head>
 <body class="h-[100dvh] w-full flex flex-col items-center justify-between select-none bg-[#090a0c]">
@@ -318,12 +328,9 @@
         </div>
 
         <!-- Booth Per-Shot Confirm Overlay -->
-        <div id="boothConfirmOverlay" class="hidden absolute inset-0 z-30 bg-black/90 backdrop-blur-md flex flex-col items-center justify-center px-2 py-3 gap-2.5">
-          <div class="text-xs font-semibold text-pink-200 tracking-wide" id="boothConfirmTitle">第 1 / 4 張拍攝完成</div>
-          <div class="relative w-full max-h-[68vh] rounded-xl overflow-hidden border border-white/25 bg-stone-950 shadow-2xl flex items-center justify-center">
-            <img id="boothConfirmImg" alt="Booth Shot Preview" class="w-full h-auto max-h-[68vh] object-contain" />
-          </div>
-          <div class="flex gap-2.5 w-full px-1">
+        <div id="boothConfirmOverlay" class="hidden pointer-events-none absolute inset-0 z-30 flex flex-col items-center justify-between px-2 py-2">
+          <div class="text-xs font-semibold text-pink-200 tracking-wide px-3 py-1 rounded-full bg-black/70" id="boothConfirmTitle">第 1 / 4 張拍攝完成</div>
+          <div class="pointer-events-auto flex gap-2.5 w-full px-1">
             <button id="boothRetakeBtn" class="flex-1 py-2.5 rounded-xl bg-stone-800 hover:bg-stone-700 text-stone-200 text-xs font-semibold border border-white/10 transition">
               重拍這張
             </button>
@@ -1593,6 +1600,8 @@
       captureMode: 'edit',
       frameMode: 'none',
       _autoFramePrev: null,
+      boothPending: null,
+      custom: null,
       polaroidTheme: 'white',
       polaroidFormat: 'classic',
       reviewCanvas: null,
@@ -4756,7 +4765,35 @@
       return POLAROID_FORMATS[state.polaroidFormat] || POLAROID_FORMATS.classic;
     }
 
+    function customCropFor(asp) {
+      const src = getActiveSourceDimensions();
+      const sAsp = src.w / Math.max(1, src.h);
+      const lr = sAsp > asp ? Math.min(0.45, (1 - asp / sAsp) / 2) : 0;
+      const tb = sAsp < asp ? Math.min(0.45, (1 - sAsp / asp) / 2) : 0;
+      return { crop: { top: tb, bottom: tb, left: lr, right: lr }, srcAsp: sAsp };
+    }
+
+    function applyCustomCrop(asp) {
+      const r = customCropFor(asp);
+      state.crop = { ...r.crop };
+      state.cropVisual = { ...r.crop };
+      return r;
+    }
+
+    // 手動拉裁切框、換比例、上一步 → 取消自訂標籤；換鏡頭導致來源比例改變 → 重新置中裁切
+    function syncCustomRatio() {
+      const c = state.custom;
+      if (!c) return;
+      const k = state.crop;
+      const same = state.ratio === 'free' && !state.cropDragging &&
+        ['top', 'bottom', 'left', 'right'].every(n => Math.abs(k[n] - c.crop[n]) < 0.001);
+      if (!same) { state.custom = null; return; }
+      const src = getActiveSourceDimensions();
+      if (Math.abs(src.w / Math.max(1, src.h) - c.srcAsp) > 0.01) Object.assign(c, applyCustomCrop(c.asp));
+    }
+
     function resizeCanvasForRatio() {
+      syncCustomRatio();
       let cw, ch;
       if (state.mode === 'review' && state.isEditingCompletedStrip && state.reviewCanvas && state.reviewCanvas.width > 0) {
         const st = document.getElementById('stageWrapper');
@@ -5012,7 +5049,10 @@
         const visH = Math.max(1, srcDim.h * Math.max(0.1, 1 - c.top - c.bottom));
         label = formatRatioLabel(visW, visH);
       }
+      if (state.custom && state.frameMode === 'none' && !state.isEditingCompletedStrip) label = state.custom.label;
       if (window.__swapLabel) label = window.__swapLabel(label);
+      const rBtn = document.getElementById('ratioToggleBtn');
+      if (rBtn) rBtn.classList.toggle('ratio-free', state.ratio === 'free' && state.frameMode === 'none' && !state.isEditingCompletedStrip);
       if (label !== _lastRatioLabelText) {
         lblEl.textContent = label;
         _lastRatioLabelText = label;
@@ -6014,16 +6054,16 @@
       const inActiveBoothSession = (typeof boothState !== 'undefined') && (
         boothState.retakeSlotIdx !== null ||
         boothState.shots.length > 0 ||
-        boothState.rawShots.length > 0
+        boothState.rawShots.length > 0 ||
+        Boolean(state.boothPending)
       );
       if (!opts.skipAutoFrameSync && !state.isEditingCompletedStrip) {
         if (state.isEditingPolaroidShot) {
           // Lock Polaroid border while editing a captured Polaroid shot
           state.frameMode = 'polaroid';
-          state._autoFramePrev = null;
         } else if (inActiveBoothSession && state.frameMode === 'booth') {
           // Lock booth layout/border while shooting remaining frames or retaking a single cell
-          state._autoFramePrev = null;
+          // （保留 _autoFramePrev，拍完後切到其他濾鏡仍可復原邊框）
         } else if (isBoothPreset || isPolPreset) {
           const targetFrame = isBoothPreset ? 'booth' : 'polaroid';
           if (state.frameMode === 'none') {
@@ -6654,6 +6694,7 @@
         videoEl.srcObject = stream;
         await videoEl.play();
         if (window.__holdEnd) window.__holdEnd();
+        endBoothPending();
         state.mode = 'camera';
         demoBanner.classList.add('hidden');
         sourceBadge.textContent = facing === 'user' ? '前鏡頭' : '後鏡頭';
@@ -6691,6 +6732,21 @@
       reader.onload = ev => {
         const img = new Image();
         img.onload = () => {
+          if (state.frameMode === 'booth' && !state.isEditingCompletedStrip && state.mode !== 'review') {
+            if (boothState.countdownTimer) clearInterval(boothState.countdownTimer);
+            boothState.countdownTimer = null;
+            boothState.countingDown = false;
+            boothCountdownOverlay.classList.add('hidden');
+            closeBoothLayoutPreview();
+            const k = Math.min(1, 4096 / Math.max(img.naturalWidth, img.naturalHeight));
+            const cv = document.createElement('canvas');
+            cv.width = Math.round(img.naturalWidth * k);
+            cv.height = Math.round(img.naturalHeight * k);
+            cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
+            state._base = 0;
+            startBoothPending(cv, true);
+            return;
+          }
           stopCameraStream();
           state.uploadedImg = img;
           state.panX = 0.0;
@@ -6715,6 +6771,7 @@
         img.src = ev.target.result;
       };
       reader.readAsDataURL(file);
+      e.target.value = '';
     });
 
     // ==========================================
@@ -7602,7 +7659,6 @@
     const boothCountdownOverlay = document.getElementById('boothCountdownOverlay');
     const boothCountdownNum = document.getElementById('boothCountdownNum');
     const boothConfirmOverlay = document.getElementById('boothConfirmOverlay');
-    const boothConfirmImg = document.getElementById('boothConfirmImg');
     const boothConfirmTitle = document.getElementById('boothConfirmTitle');
     const boothNextBtn = document.getElementById('boothNextBtn');
     const boothResultThemeRow = document.getElementById('boothResultThemeRow');
@@ -7945,7 +8001,6 @@
         boothState._lastFrameMode = 'booth'; // prevent layout preview popup on single-slot retake
         exitReviewMode(false);
         state.frameMode = 'booth';
-        state._autoFramePrev = null;
         if (origRec) {
           fxParticles.length = 0;
           applyBoothCellToUI(origRec);
@@ -8035,6 +8090,7 @@
           : 'booth-layout-btn shrink-0 px-2 py-0.5 rounded-md text-[10px] font-medium bg-stone-800 text-stone-300 hover:text-white transition';
       });
       syncBoothHud();
+      if (state.boothPending) syncBoothPendingLabels();
       if (boothState.previewingLayout) renderBoothLayoutPreview();
     }
 
@@ -8097,6 +8153,7 @@
       const _cAsp0 = cw0 / Math.max(1, ch0);
       const _sAsp0 = src.w / Math.max(1, src.h);
       const _cropW = _sAsp0 > _cAsp0 ? src.h * _cAsp0 : src.w;
+      const _z = Math.max(1, state.zoom || 1);
       const _qs = Math.max(1, Math.min(2, _cropW / cw0));
       const cw = Math.round(cw0 * _qs);
       const ch = Math.round(ch0 * _qs);
@@ -8113,6 +8170,12 @@
       } else {
         sh = src.w / cAsp;
         sy = (src.h - sh) * 0.5;
+      }
+      if (state.boothPending) {
+        sw /= _z;
+        sh /= _z;
+        sx = Math.max(0, Math.min(src.w - sw, (0.5 + (state.panX || 0)) * src.w - sw * 0.5));
+        sy = Math.max(0, Math.min(src.h - sh, (0.5 + (state.panY || 0)) * src.h - sh * 0.5));
       }
       if (state.mode === 'camera' && state.mirror && !window.__noMir) {
         ctx.translate(cw, 0);
@@ -8357,9 +8420,27 @@
       const cfg = BOOTH_LAYOUTS[boothState.layout];
       const total = cfg.cols * cfg.rows;
       const shotIdx = boothState.shots.length + 1;
-      boothState.pendingShotUrl = captureCompositeDataUrl();
-      boothState.pendingRawShot = captureRawShotRecord();
-      boothConfirmImg.src = boothState.pendingShotUrl;
+      startBoothPending(captureSourceCanvas(), false);
+    }
+
+    function captureSourceCanvas() {
+      const src = getActiveSourceDimensions();
+      const cv = document.createElement('canvas');
+      cv.width = src.w;
+      cv.height = src.h;
+      const ctx = cv.getContext('2d');
+      if (state.mode === 'camera' && state.mirror && !window.__noMir) {
+        ctx.translate(cv.width, 0);
+        ctx.scale(-1, 1);
+      }
+      ctx.drawImage(src.el, 0, 0, cv.width, cv.height);
+      return cv;
+    }
+
+    function syncBoothPendingLabels() {
+      const cfg = BOOTH_LAYOUTS[boothState.layout];
+      const total = cfg.cols * cfg.rows;
+      const shotIdx = boothState.shots.length + 1;
       if (boothState.retakeSlotIdx !== null) {
         const ord = BOOTH_ORDINAL_LABELS[boothState.retakeSlotIdx] || `第${boothState.retakeSlotIdx + 1}張`;
         boothConfirmTitle.textContent = `重拍 ${ord}`;
@@ -8368,7 +8449,41 @@
         boothConfirmTitle.textContent = `${cfg.label} · 第 ${shotIdx} / ${total} 張`;
         boothNextBtn.textContent = shotIdx >= total ? '完成！合成拍貼' : `確認，拍下一張 (${shotIdx + 1}/${total})`;
       }
+    }
+
+    // 定格照片當成「編輯中的圖片」：可縮放、拖移、換濾鏡，按確認才輸出
+    function startBoothPending(canvas, imported) {
+      const prev = state.boothPending || {
+        mode: state.mode, img: state.uploadedImg,
+        zoom: state.zoom, panX: state.panX || 0, panY: state.panY || 0
+      };
+      const mirrored = prev.mode === 'camera' && state.mirror;
+      state.boothPending = prev;
+      state.uploadedImg = canvas;
+      state.mode = 'image';
+      state.zoom = imported ? 1.0 : prev.zoom;
+      state.panX = imported ? 0 : (mirrored ? -prev.panX : prev.panX);
+      state.panY = imported ? 0 : prev.panY;
+      zoomPill.textContent = zoomDisplayText();
+      clearUndoHistory();
+      syncBoothPendingLabels();
+      document.body.classList.add('booth-pending');
       boothConfirmOverlay.classList.remove('hidden');
+    }
+
+    function endBoothPending() {
+      const p = state.boothPending;
+      if (!p) return;
+      state.boothPending = null;
+      state.mode = p.mode;
+      state.uploadedImg = p.img;
+      state.zoom = p.zoom;
+      state.panX = p.panX;
+      state.panY = p.panY;
+      zoomPill.textContent = zoomDisplayText();
+      clearUndoHistory();
+      document.body.classList.remove('booth-pending');
+      boothConfirmOverlay.classList.add('hidden');
     }
 
     boothCountdownOverlay.addEventListener('click', () => {
@@ -8376,11 +8491,17 @@
     });
 
     document.getElementById('boothRetakeBtn').addEventListener('click', () => {
+      endBoothPending();
       boothConfirmOverlay.classList.add('hidden');
       boothState.pendingShotUrl = '';
     });
 
     document.getElementById('boothNextBtn').addEventListener('click', async () => {
+      if (state.boothPending) {
+        boothState.pendingShotUrl = captureCompositeDataUrl();
+        boothState.pendingRawShot = captureRawShotRecord();
+        endBoothPending();
+      }
       boothConfirmOverlay.classList.add('hidden');
       if (boothState.pendingShotUrl) {
         boothState.shots.push(boothState.pendingShotUrl);
@@ -9456,6 +9577,7 @@
     }
 
     function syncFrameModeUI() {
+      if (state.boothPending && state.frameMode !== 'booth') endBoothPending();
       if ((state.frameMode === 'polaroid' || state.frameMode === 'booth') && state.ratio === 'free') {
         state.ratio = state._lastNonFreeRatio || '9:16';
         state.crop = { top: 0, bottom: 0, left: 0, right: 0 };
@@ -9840,6 +9962,7 @@
     let shutterHoverChoice = null;
 
     shutterBtnEl.addEventListener('pointerdown', e => {
+      if (state.boothPending) { showToast('請先選擇重拍這張或確認'); return; }
       if (state.mode !== 'review' && state.mode !== 'image') return;
       e.preventDefault();
       shutterHolding = true;
@@ -9979,7 +10102,6 @@
         state._polDevEditPct = frozenPct;
         state.isEditingPolaroidShot = true;
         state.frameMode = 'polaroid';
-        state._autoFramePrev = null;
         enterReviewMode(rawPolCanvas);
         if (typeof syncFrameModeUI === 'function') syncFrameModeUI();
         syncPolaroidEditDevOverlay();
@@ -9989,6 +10111,102 @@
         enterReviewModeFromDataUrl(urlToEdit, { isCompletedStrip: isStrip });
       }
     });
+
+    // ---------- 自由比例：長按比例按鈕輸入自訂比例 ----------
+    (function () {
+      const btn = document.getElementById('ratioToggleBtn');
+      const box = document.createElement('div');
+      box.className = 'hidden fixed inset-0 z-[100] flex items-center justify-center bg-black/70 px-6';
+      box.innerHTML = `<div class="w-full max-w-xs rounded-2xl bg-stone-900 border border-white/15 p-4 flex flex-col gap-3">
+        <div class="text-sm font-semibold text-stone-100">自訂比例（寬:高）</div>
+        <div data-role="err" role="alert" class="hidden rounded-lg bg-rose-500/20 border border-rose-300/40 px-3 py-2 text-xs text-rose-100"></div>
+        <input type="text" inputmode="text" placeholder="例如 16:10、7:3、2.35" class="w-full rounded-lg bg-stone-950 border border-white/20 px-3 py-2 text-base text-stone-100 outline-none" />
+        <div class="flex gap-2">
+          <button type="button" data-act="cancel" class="flex-1 py-2 rounded-xl bg-stone-800 text-stone-200 text-sm">取消</button>
+          <button type="button" data-act="ok" class="flex-1 py-2 rounded-xl bg-amber-100 text-stone-900 text-sm font-semibold">套用</button>
+        </div>
+      </div>`;
+      document.body.appendChild(box);
+      const input = box.querySelector('input');
+      const err = box.querySelector('[data-role="err"]');
+      const setError = msg => { err.textContent = msg; err.classList.toggle('hidden', !msg); };
+      input.addEventListener('input', () => setError(''));
+      const close = () => { input.blur(); box.classList.add('hidden'); };
+      const submit = () => {
+        const text = input.value.trim().replace(/[：﹕]/g, ':').replace(/[．。]/g, '.');
+        const m = text.match(/^(\d*\.?\d+)\s*(?:[:\/xX×*]\s*(\d*\.?\d+))?$/);
+        const w = m ? parseFloat(m[1]) : 0;
+        const h = m ? (m[2] ? parseFloat(m[2]) : 1) : 0;
+        const asp = w / h;
+        if (!(asp > 0 && isFinite(asp))) { setError('格式無法辨識，請輸入像 16:10 或 2.35'); return; }
+        // 極限：最多 5:1 / 1:5，且裁切後至少保留來源寬或高的 10%
+        const src = getActiveSourceDimensions();
+        const sAsp = src.w / Math.max(1, src.h);
+        const max = Math.min(5, sAsp / 0.1), min = Math.max(0.2, sAsp * 0.1);
+        const up = v => Math.ceil(v * 100 - 1e-6) / 100, down = v => Math.floor(v * 100 + 1e-6) / 100;
+        if (asp > max + 1e-9) { setError(`太細長了（太寬），極限只能到 ${w}:${up(w / max)} 或 ${down(h * max)}:${h}`); return; }
+        if (asp < min - 1e-9) { setError(`太細長了（太高），極限只能到 ${w}:${down(w / min)} 或 ${up(h * min)}:${h}`); return; }
+        pushUndoSnapshot();
+        const label = m[2] ? `${m[1]}:${m[2]}` : `${m[1]}:1`;
+        state.zoom = 1.0;
+        state.panX = 0;
+        state.panY = 0;
+        state.custom = { asp, label, ...applyCustomCrop(asp) };
+        zoomPill.textContent = zoomDisplayText();
+        syncRatioLabelUI();
+        close();
+      };
+
+      const openBox = () => {
+        document.getElementById('ratioMenu').classList.add('hidden');
+        input.value = state.custom ? state.custom.label : '';
+        setError('');
+        downOnBackdrop = false;
+        box.classList.remove('hidden');
+      };
+      // 只有「在背景上按下」才算點背景關閉，避免長按放開時把剛開的框關掉
+      let downOnBackdrop = false;
+      box.addEventListener('pointerdown', e => { downOnBackdrop = e.target === box; });
+      box.addEventListener('click', e => {
+        e.stopPropagation();
+        const actEl = e.target.closest('[data-act]'); // 按鈕文字被拆成 span，要往上找按鈕
+        const act = actEl && actEl.dataset.act;
+        if (act === 'ok') submit();
+        else if (act === 'cancel' || (e.target === box && downOnBackdrop)) close();
+      });
+      input.addEventListener('keydown', e => { if (e.key === 'Enter') submit(); });
+
+      const bindLongPress = (el, canStart, onLong) => {
+        let timer = null, fired = false, sx = 0, sy = 0;
+        const stop = () => { clearTimeout(timer); timer = null; };
+        el.addEventListener('pointerdown', e => {
+          fired = false;
+          stop();
+          if (!canStart()) return;
+          sx = e.clientX; sy = e.clientY;
+          timer = setTimeout(() => {
+            onLong();
+            fired = true;
+            openBox();
+            // 放開手指後才聚焦，手機鍵盤才會跳出來
+            window.addEventListener('pointerup', () => setTimeout(() => { fired = false; input.focus(); }, 50), { once: true, capture: true });
+          }, 500);
+        });
+        el.addEventListener('pointermove', e => { if (Math.hypot(e.clientX - sx, e.clientY - sy) > 12) stop(); });
+        ['pointerup', 'pointercancel', 'pointerleave'].forEach(t => el.addEventListener(t, stop));
+        el.addEventListener('contextmenu', e => e.preventDefault());
+        el.addEventListener('click', e => {
+          if (!fired) return;
+          fired = false;
+          e.stopImmediatePropagation();
+          e.preventDefault();
+        }, true);
+      };
+      const plain = () => state.frameMode === 'none' && !state.isEditingCompletedStrip;
+      bindLongPress(btn, () => plain() && state.ratio === 'free', () => {});
+      const freeOpt = document.querySelector('.ratio-btn[data-ratio="free"]');
+      bindLongPress(freeOpt, plain, () => { if (state.ratio !== 'free') freeOpt.click(); });
+    })();
 
     // ==========================================
     // 10. Initialize
