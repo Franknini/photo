@@ -10448,50 +10448,133 @@
     const AI_ORT = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/';
     const AI_MODEL = 'https://huggingface.co/onnx-community/ormbg-ONNX/resolve/main/onnx/model_quantized.onnx';
     const AI_SIZE = 1024;
-    const ai = { worker: null, busy: null, ui: null };
+    // 修正過 MaxPool、可用 WebGPU 執行的同一模型（fp16，約 84 MB）
+    const AI_GPU_MODEL = 'https://huggingface.co/d30social/ormbg-ortweb/resolve/main/onnx/model_fp16.onnx';
+    const AI_GPU_FLAG = 'portraitAiGpuTrying'; // 上次用 GPU 時網頁當掉的話，之後改用 CPU
+    const ai = { worker: null, busy: null, ui: null, noGpu: false };
+    function aiGpuAllowed() {
+      try { return !ai.noGpu && !localStorage.getItem(AI_GPU_FLAG); } catch (_) { return !ai.noGpu; }
+    }
+    function aiGpuMark(on) { try { on ? localStorage.setItem(AI_GPU_FLAG, '1') : localStorage.removeItem(AI_GPU_FLAG); } catch (_) { } }
 
     function aiWorkerMain() {
-      let session = null;
-      self.onmessage = async e => {
-        const { ort_url, model_url, size, data } = e.data;
+      let session = null, device = '';
+      async function load(url, report) {
+        let cache = null, res = null;
+        try { cache = await caches.open('portrait-ai-v1'); res = await cache.match(url); } catch (_) { }
+        if (res) return res.arrayBuffer();
+        res = await fetch(url);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const total = Number(res.headers.get('content-length')) || 88e6;
+        const reader = res.body.getReader(), parts = [];
+        let got = 0;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          parts.push(value);
+          got += value.length;
+          if (report) self.postMessage({ progress: Math.min(99, Math.round(got / total * 100)) });
+        }
+        const blob = new Blob(parts);
+        try { if (cache) await cache.put(url, new Response(blob)); } catch (_) { }
+        return blob.arrayBuffer();
+      }
+      // float32 -> float16（模型輸入若要求半精度時使用）
+      function half(src) {
+        const out = new Uint16Array(src.length), f = new Float32Array(1), u = new Uint32Array(f.buffer);
+        for (let i = 0; i < src.length; i++) {
+          f[0] = src[i];
+          const x = u[0], e = ((x >>> 23) & 0xff) - 112;
+          out[i] = e <= 0 ? 0 : (((x >>> 16) & 0x8000) | (e << 10) | ((x >>> 13) & 0x3ff));
+        }
+        return out;
+      }
+      async function exec(data, size) {
+        const dims = [1, 3, size, size], name = session.inputNames[0];
+        let out;
+        try { out = await session.run({ [name]: new ort.Tensor('float32', data, dims) }); }
+        catch (err) {
+          if (!/float16/i.test(String(err))) throw err;
+          out = await session.run({ [name]: new ort.Tensor('float16', half(data), dims) });
+        }
+        let m = out[session.outputNames[0]];
+        let v = m.data;
+        if (m.type === 'float16' && v instanceof Uint16Array) v = Array.from(v, h => {
+          const e = (h >> 10) & 31, f = h & 1023;
+          return (h & 0x8000 ? -1 : 1) * (e ? Math.pow(2, e - 15) * (1 + f / 1024) : f / 16777216);
+        });
+        const bytes = new Uint8Array(size * size);
+        let max = 0;
+        for (let i = 0; i < bytes.length; i++) {
+          bytes[i] = Math.max(0, Math.min(1, (v[i] - 0.08) / 0.84)) * 255; // 去掉淡淡的雜點
+          if (!(v[i] <= max)) max = v[i];
+        }
+        if (Number.isNaN(max)) throw new Error('NaN output');
+        return bytes;
+      }
+      let queue = Promise.resolve();
+      async function handle({ ort_url, cpu_url, gpu_url, use_gpu, size, data }) {
         try {
-          if (!session) {
-            importScripts(ort_url + 'ort.wasm.min.js');
+          if (!self.ort) {
+            importScripts(ort_url + 'ort.webgpu.min.js');
             ort.env.wasm.wasmPaths = ort_url;
             ort.env.wasm.numThreads = 1;
-            let cache = null, res = null;
-            try { cache = await caches.open('portrait-ai-v1'); res = await cache.match(model_url); } catch (_) { }
-            let buf;
-            if (res) buf = await res.arrayBuffer();
-            else {
-              res = await fetch(model_url);
-              if (!res.ok) throw new Error('HTTP ' + res.status);
-              const total = Number(res.headers.get('content-length')) || 44e6;
-              const reader = res.body.getReader(), parts = [];
-              let got = 0;
-              for (;;) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                parts.push(value);
-                got += value.length;
-                self.postMessage({ progress: Math.min(99, Math.round(got / total * 100)) });
-              }
-              const blob = new Blob(parts);
-              try { if (cache) await cache.put(model_url, new Response(blob)); } catch (_) { }
-              buf = await blob.arrayBuffer();
-            }
-            self.postMessage({ stage: 'run' });
-            session = await ort.InferenceSession.create(buf, { executionProviders: ['wasm'] });
           }
-          self.postMessage({ stage: 'run' });
-          const out = await session.run({ [session.inputNames[0]]: new ort.Tensor('float32', data, [1, 3, size, size]) });
-          const m = out[session.outputNames[0]].data, bytes = new Uint8Array(size * size);
-          for (let i = 0; i < bytes.length; i++) bytes[i] = Math.max(0, Math.min(1, (m[i] - 0.08) / 0.84)) * 255; // 去掉淡淡的雜點
-          self.postMessage({ bytes }, [bytes.buffer]);
+          if (!session && use_gpu) {
+            try {
+              const adapter = self.navigator.gpu && await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+              if (adapter && adapter.features.has('shader-f16')) {
+                self.postMessage({ gpu: 'try' });
+                const buf = await load(gpu_url, !!data);
+                session = await ort.InferenceSession.create(buf, { executionProviders: ['webgpu'] });
+                device = 'GPU';
+                self.postMessage({ gpu: 'ready' });
+              }
+            } catch (err) { console.warn('WebGPU load failed:', err); session = null; self.postMessage({ gpu: 'fail' }); }
+          }
+          if (!data) return; // 只做預熱
+          if (!session) {
+            session = await ort.InferenceSession.create(await load(cpu_url, true), { executionProviders: ['wasm'] });
+            device = 'CPU';
+          }
+          self.postMessage({ stage: 'run', device });
+          let bytes;
+          try { bytes = await exec(data, size); }
+          catch (err) {
+            if (device !== 'GPU') throw err;
+            console.warn('WebGPU run failed:', err);
+            self.postMessage({ gpu: 'fail' });
+            session = await ort.InferenceSession.create(await load(cpu_url, true), { executionProviders: ['wasm'] });
+            device = 'CPU';
+            self.postMessage({ stage: 'run', device });
+            bytes = await exec(data, size);
+          }
+          self.postMessage({ bytes, device }, [bytes.buffer]);
         } catch (err) {
           self.postMessage({ error: String(err && err.message || err) });
         }
-      };
+      }
+      self.onmessage = e => { queue = queue.then(() => handle(e.data)); };
+    }
+
+    function aiStartWorker() {
+      if (!ai.worker) ai.worker = new Worker(URL.createObjectURL(new Blob([`(${aiWorkerMain})()`], { type: 'text/javascript' })));
+      ai.worker.onmessage = e => aiGpuMessage(e.data);
+      return ai.worker;
+    }
+    function aiGpuMessage(m) {
+      if (m.gpu === 'try') aiGpuMark(true);
+      else if (m.gpu === 'ready') aiGpuMark(false);
+      else if (m.gpu === 'fail') { ai.noGpu = true; aiGpuMark(false); }
+    }
+    const aiRequest = data => ({ ort_url: AI_ORT, cpu_url: AI_MODEL, gpu_url: AI_GPU_MODEL, use_gpu: aiGpuAllowed(), size: AI_SIZE, data });
+    // 開啟人像時，若模型已下載過就先在背景準備好，拍照時少等一段
+    async function aiWarm() {
+      try {
+        if (ai.worker || !aiGpuAllowed() || !navigator.gpu) return;
+        const cache = await caches.open('portrait-ai-v1');
+        if (await cache.match(AI_GPU_MODEL)) aiStartWorker().postMessage(aiRequest(null));
+      } catch (e) { console.warn('AI warm failed:', e); }
     }
 
     function aiOverlay(text) {
@@ -10520,9 +10603,11 @@
       for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) data[c * n + i] = d[i * 4 + c] / 255;
       aiOverlay('AI 精細分割中…');
       ai.busy = new Promise(resolve => {
-        let timer = null;
+        let timer = null, clock = null, label = '';
+        const t0 = performance.now();
         const finish = (bytes, failed) => {
           clearTimeout(timer);
+          clearInterval(clock);
           if (failed) {
             if (ai.worker) ai.worker.terminate();
             ai.worker = null;
@@ -10533,19 +10618,22 @@
           resolve(bytes);
         };
         try {
-          if (!ai.worker) ai.worker = new Worker(URL.createObjectURL(new Blob([`(${aiWorkerMain})()`], { type: 'text/javascript' })));
+          aiStartWorker();
           ai.worker.onmessage = e => {
             const m = e.data;
-            if (m.progress != null) aiOverlay(`第一次使用，下載 AI 模型 ${m.progress}%`);
-            else if (m.stage === 'run') aiOverlay('AI 精細分割中…');
-            else if (m.bytes) finish(m.bytes);
+            if (m.gpu) aiGpuMessage(m);
+            else if (m.progress != null) { label = ''; aiOverlay(`第一次使用，下載 AI 模型 ${m.progress}%`); }
+            else if (m.stage === 'run') label = `AI 精細分割中（${m.device}）`;
+            else if (m.bytes) { finish(m.bytes); showToast(`分割完成：${m.device}，${((performance.now() - t0) / 1000).toFixed(1)} 秒`); }
             else { console.warn('AI segment:', m.error); finish(null, true); }
           };
+          label = 'AI 準備中';
+          clock = setInterval(() => { if (label) aiOverlay(`${label}… ${Math.round((performance.now() - t0) / 1000)} 秒`); }, 500);
           ai.worker.onerror = e => { console.warn('AI worker:', e.message); finish(null, true); };
           timer = setTimeout(() => finish(null, true), 180000);
           aiOverlay('AI 精細分割中…');
           ai.ui.querySelector('[data-role="skip"]').onclick = () => finish(null);
-          ai.worker.postMessage({ ort_url: AI_ORT, model_url: AI_MODEL, size: AI_SIZE, data }, [data.buffer]);
+          ai.worker.postMessage(aiRequest(data), [data.buffer]);
         } catch (e) { console.warn('AI start failed:', e); finish(null, true); }
       });
       return ai.busy;
@@ -10694,7 +10782,7 @@
           syncFrameModeUI();
         }
       }
-      if (on) { seg.key = ''; segLoad(); }
+      if (on) { seg.key = ''; segLoad(); aiWarm(); }
       pmSave();
       pmSyncUI();
     }
@@ -10809,7 +10897,7 @@
           vec3 bg=texture2D(u_b,uv).rgb; vec4 c=texture2D(u_c,uv);
           bg=mix(bg,c.rgb,u_mix);
           vec3 o=mix(bg,texture2D(u_a,uv).rgb,m);
-          float e=u_side>0.5 ? smoothstep(0.45,0.6,m)*(1.0-smoothstep(0.85,1.0,m)) : smoothstep(0.0,0.15,m)*(1.0-smoothstep(0.4,0.55,m));
+          float e=u_side>0.5 ? m : 1.0-m; // 整個人像或整個背景
           gl_FragColor=vec4(mix(o,vec3(1.0),e*u_flash),1.0); }`);
       const target = () => {
         const t = gl.createTexture();
@@ -10849,6 +10937,7 @@
       const P = state.portrait;
       if (!P.mode || state.comparing || state.isEditingCompletedStrip) return false;
       const other = P.slots[P.target === 'bg' ? 'person' : 'bg'];
+      if (performance.now() - pmFlashAt < 1000) return true; // 兩側都是原圖時也要能閃
       return !(state.preset.id === 'original_none' && other.presetId === 'original_none' && P.blur === 0);
     }
     function pmPass(prog, out, w, h, texs, uni) {
@@ -10907,7 +10996,7 @@
         pmPass(G.blur, G.D.f, qw, qh, [['u_a', from.t, 0]], { u_size: [qw, qh], u_r: [r / qw, r / qh] });
         pmPass(G.blur, G.C.f, qw, qh, [['u_a', G.D.t, 0]], { u_size: [qw, qh], u_r: [r * 0.45 / qw, r * 0.45 / qh] });
       }
-      const flash = Math.max(0, 1 - (performance.now() - pmFlashAt) / 1000) * 0.85;
+      const flash = Math.max(0, 1 - (performance.now() - pmFlashAt) / 1000) * 0.6;
       pmPass(G.comp, null, w, h, [['u_a', G.A.t, 0], ['u_b', G.B.t, 1], ['u_c', blur > 0 ? G.C.t : G.B.t, 3], ['u_mask', G.mask, 2]],
         Object.assign({ u_size: [w, h], u_mix: blur > 0 ? Math.min(1, blur * 8) : 0, u_flash: flash, u_side: P.target === 'person' ? 1 : 0 }, cover));
       gl.activeTexture(gl.TEXTURE1);
