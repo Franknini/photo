@@ -151,7 +151,7 @@
     body.booth-pending #boothConfirmOverlay { top: -2.25rem; bottom: -3.25rem; }
     body.booth-pending #boothHud { display: none; }
     /* 按鈕文字會被拆成 span 並在按住時替換；讓觸控目標固定是按鈕本身，放開事件才不會遺失 */
-    #compareBtn *, #ratioToggleBtn *, .ratio-btn * { pointer-events: none; }
+    #compareBtn *, #ratioToggleBtn *, .ratio-btn *, #gestureQuickPill * { pointer-events: none; }
     .ratio-btn { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
     #ratioToggleBtn { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
     #ratioToggleBtn.ratio-free { border: 1.5px dashed #fcd34d; color: #fde68a; background-color: rgba(120, 83, 9, 0.35); }
@@ -1665,12 +1665,12 @@
     const valTone = document.getElementById('valTone');
 
     let toastTimer = null;
-    function showToast(msg) {
+    function showToast(msg, ms) {
       if (window.__hideToast) return;
       toastEl.textContent = msg;
       toastEl.classList.remove('opacity-0');
       clearTimeout(toastTimer);
-      toastTimer = setTimeout(() => toastEl.classList.add('opacity-0'), 2200);
+      toastTimer = setTimeout(() => toastEl.classList.add('opacity-0'), ms || 2200);
     }
 
     // ==========================================
@@ -4874,6 +4874,8 @@
       const src = getActiveSourceDimensions();
       if (src.el === demoCanvas) drawDemoScene(t);
       pmSegTick(nowMs, src);
+      perfTick(nowMs);
+      gestureWatch();
 
       const p = (state.isEditingCompletedStrip && state.stripEdit)
         ? (PRESETS.find(x => x.id === 'original_none') || state.preset)
@@ -4973,18 +4975,18 @@
         };
 
         if (pmActive()) {
-          pmRender((pp, sl) => {
+          pmRender((pp, sl, lw, lh) => {
             const e2 = getProgramEntry(pp.engine);
             gl.useProgram(e2.program);
             if (e2.posLoc >= 0) { gl.enableVertexAttribArray(e2.posLoc); gl.vertexAttribPointer(e2.posLoc, 2, gl.FLOAT, false, 0, 0); }
             const U = e2.locs;
-            gl.viewport(0, 0, glCanvas.width, glCanvas.height);
+            gl.viewport(0, 0, lw, lh);
             gl.activeTexture(gl.TEXTURE0);
             gl.bindTexture(gl.TEXTURE_2D, tex);
             gl.uniform1i(U.u_tex, 0);
             if (glassTex && U.u_glassMap) { gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, glassTex); gl.uniform1i(U.u_glassMap, 1); gl.activeTexture(gl.TEXTURE0); }
             gl.uniform2f(U.u_texel, 1.0 / src.w, 1.0 / src.h);
-            gl.uniform2f(U.u_res, glCanvas.width, glCanvas.height);
+            gl.uniform2f(U.u_res, lw, lh);
             gl.uniform1f(U.u_time, t);
             gl.uniform1f(U.u_engine, pp.engine);
             gl.uniform1f(U.u_glassMode, pp.glassMode || 0.0);
@@ -7653,6 +7655,7 @@
     }
 
     function captureCompositeDataUrl() {
+      if (perfLite()) { perf.full = true; cancelAnimationFrame(rafId); render(performance.now()); perf.full = false; }
       if (stripFlash) { pmStripFlashEnd(); cancelAnimationFrame(rafId); render(performance.now()); }
       state._pmRaw = state.portrait.mode && !state.isEditingCompletedStrip ? captureSourceCanvas() : null;
       pmRefineForCapture();
@@ -9860,12 +9863,13 @@
         gestureState.holdCount = 0;
         return;
       }
+      if (gestureState.counting) { gestureHudEl.textContent = '倒數中，按快門可取消'; return; }
       if (nowMs < gestureState.cooldownUntil) {
         gestureHudEl.textContent = '已拍攝 · 稍候可再比手勢';
         gestureHudEl.classList.remove('hidden');
         return;
       }
-      if (state._segRan || nowMs - gestureState.lastDetectMs < 220) return;
+      if (gestureState.counting || state._segRan || nowMs - gestureState.lastDetectMs < 220) return;
       gestureState.lastDetectMs = nowMs;
       if (!videoEl || videoEl.readyState < 2 || !videoEl.videoWidth) return;
       let res = null;
@@ -9898,10 +9902,13 @@
             let rem = delay;
             boothCountdownNum.textContent = rem;
             boothCountdownOverlay.classList.remove('hidden');
-            const gTimer = setInterval(() => {
+            gestureState.counting = true;
+            gestureState.frame = state.frameMode;
+            gestureState.timer = setInterval(() => {
               rem -= 1;
               if (rem <= 0) {
-                clearInterval(gTimer);
+                clearInterval(gestureState.timer);
+                gestureState.counting = false;
                 boothCountdownOverlay.classList.add('hidden');
                 fireAfterGesture();
               } else {
@@ -10757,6 +10764,7 @@
     // 快速拍照／拍立得：定住當下畫面，算完 AI 再真正拍下
     async function aiShutter() {
       seg.hold = true;
+      perf.full = true;
       ai.base = state.devRot || 0;
       videoEl.pause();
       try {
@@ -10770,6 +10778,7 @@
         ai.shooting = false;
         window.__noShutterDelay = false;
         seg.hold = false;
+        perf.full = false;
         videoEl.play().catch(() => { });
       }
     }
@@ -10793,8 +10802,10 @@
     // 快門當下：存下兩側濾鏡結果、原始畫面、構圖參數和拍攝方向
     function jobShoot() {
       if (jobs.list.length >= JOB_MAX) { showToast('背景還在處理，請稍等一下再拍'); return; }
+      perf.full = true;
       cancelAnimationFrame(rafId);
       render(performance.now());
+      perf.full = false;
       const G = pmGL, w = glCanvas.width, h = glCanvas.height;
       const read = o => { const d = new Uint8Array(w * h * 4); gl.bindFramebuffer(gl.FRAMEBUFFER, o.f); gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, d); return d; };
       const job = { w, h, A: read(G.A), B: read(G.B), cover: { ...G.cover }, blur: state.portrait.blur / 100, base: state.devRot || 0, name: `ig-${state.preset.id}-${Date.now()}.png` };
@@ -11068,6 +11079,74 @@
       pmRebuildStrip();
     }
 
+    // ---------- 預覽效能與掉幀提示（只影響人像模式的即時預覽）----------
+    const perf = { full: false, frames: 0, since: 0, last: 0, warned: false };
+    const perfLite = () => savedStore.perfMode === 'smooth' && state.portrait.mode && state.mode === 'camera' && !perf.full;
+    function perfTick(now) {
+      if (!state.portrait.mode || state.mode !== 'camera' || document.hidden || savedStore.perfMode === 'smooth' || perf.warned || now - perf.last > 1000) {
+        perf.frames = 0; perf.since = now; perf.last = now;
+        return;
+      }
+      perf.last = now;
+      perf.frames++;
+      if (now - perf.since < 3000) return;
+      if (perf.frames * 1000 / (now - perf.since) < 20) {
+        perf.warned = true;
+        showToast('預覽有點卡，可到設定把「預覽效能」改成流暢優先', 4000);
+      }
+      perf.frames = 0; perf.since = now;
+    }
+
+    // ---------- 手勢拍照收尾 ----------
+    function gestureCancel() {
+      if (!gestureState.counting) return;
+      clearInterval(gestureState.timer);
+      gestureState.counting = false;
+      boothCountdownOverlay.classList.add('hidden');
+      gestureState.cooldownUntil = performance.now() + 1500;
+    }
+    // 倒數中若進入精修、換邊框、關手勢或切到背景，就取消
+    function gestureWatch() {
+      if (gestureState.counting && (state.mode !== 'camera' || state.frameMode !== gestureState.frame || state.gestureMode === 'none' || document.hidden)) gestureCancel();
+      const pill = document.getElementById('gestureQuickPill');
+      if (!pill) return;
+      const show = state.mode === 'camera' && !state.isEditingCompletedStrip;
+      const text = state.gestureMode === 'none' ? '手勢：關' : `手勢：${(GESTURE_LABELS[state.gestureMode] || '').replace(/^\S+\s/, '')} · ${state.gestureDelaySec} 秒`;
+      if (pill.dataset.text !== text) pill.textContent = pill.dataset.text = text;
+      pill.classList.toggle('hidden', !show);
+    }
+    function initLastUI() {
+      const select = document.getElementById('settingsGestureSelect');
+      const pill = document.createElement('button');
+      pill.type = 'button';
+      pill.id = 'gestureQuickPill';
+      pill.className = 'hidden absolute bottom-2 left-1/2 -translate-x-1/2 z-20 px-3 py-1.5 rounded-full bg-stone-900/80 border border-white/15 text-[11px] text-stone-100 whitespace-nowrap';
+      document.getElementById('stageWrapper').appendChild(pill);
+      // 不讓取景畫面的對焦／拖移手勢搶走點擊
+      ['pointerdown', 'pointerup', 'touchstart', 'touchend', 'mousedown'].forEach(t => pill.addEventListener(t, e => e.stopPropagation(), { passive: true }));
+      pill.addEventListener('click', e => {
+        e.stopPropagation();
+        if (state.gestureMode !== 'none') savedStore.lastGesture = state.gestureMode;
+        select.value = state.gestureMode === 'none' ? (savedStore.lastGesture || 'Thumb_Up') : 'none';
+        select.dispatchEvent(new Event('change'));
+        syncSettingsUI();
+      });
+      select.addEventListener('change', () => { if (select.value !== 'none') { savedStore.lastGesture = select.value; persistSavedStore(); } });
+      // 手動按快門＝取消手勢倒數
+      shutterBtnEl.addEventListener('pointerdown', gestureCancel);
+      const row = document.createElement('div');
+      row.className = 'px-3.5 py-2.5';
+      row.innerHTML = `<div class="flex items-center justify-between gap-3"><span class="text-stone-100 text-[13px]">預覽效能</span>
+        <select id="settingsPerfSelect" class="bg-stone-800 text-stone-100 border border-white/15 rounded-lg px-2 py-1 text-xs outline-none">
+          <option value="quality">畫質優先</option><option value="smooth">流暢優先</option></select></div>
+        <div class="text-[10px] text-stone-400 mt-1">只降低人像模式的預覽畫質，拍出來的照片畫質不變</div>`;
+      const anchor = document.getElementById('settingsShadowModeSelect').parentElement;
+      anchor.parentElement.insertBefore(row, anchor);
+      const ps = row.querySelector('select');
+      ps.value = savedStore.perfMode === 'smooth' ? 'smooth' : 'quality';
+      ps.addEventListener('change', () => { savedStore.perfMode = ps.value; persistSavedStore(); });
+    }
+
     // 每次 render 呼叫一次；state._segRan 讓同一幀不再跑人臉／手勢
     function pmSegTick(nowMs, src) {
       state._segRan = false;
@@ -11083,7 +11162,7 @@
         if (seg.model) segPill();
       }
       const live = state.mode === 'camera';
-      if (!seg.model || (live ? nowMs - seg.lastRun < 70 : seg.done)) return;
+      if (!seg.model || (live ? nowMs - seg.lastRun < (perfLite() ? 125 : 70) : seg.done)) return;
       if (src.el === videoEl && videoEl.readyState < 2) return;
       seg.lastRun = nowMs;
       state._segRan = true;
@@ -11152,7 +11231,7 @@
           syncFrameModeUI();
         }
       }
-      if (on) { seg.key = ''; aiWarm(); }
+      if (on) { seg.key = ''; perf.warned = false; aiWarm(); }
       if (state.isEditingCompletedStrip && state.stripEdit) {
         // 模型載好才能幫各格算遮罩
         const go = () => { pmInitCells(); pmStripFocus(); };
@@ -11364,7 +11443,7 @@
         }
         const r = blur * 0.04 * Math.min(qw, qh);
         pmPass(G.blur, S.D.f, qw, qh, [['u_a', from.t, 0]], { u_size: [qw, qh], u_r: [r / qw, r / qh] });
-        pmPass(G.blur, S.C.f, qw, qh, [['u_a', S.D.t, 0]], { u_size: [qw, qh], u_r: [r * 0.45 / qw, r * 0.45 / qh] });
+        if (!perfLite()) pmPass(G.blur, S.C.f, qw, qh, [['u_a', S.D.t, 0]], { u_size: [qw, qh], u_r: [r * 0.45 / qw, r * 0.45 / qh] });
       }
       pmPass(G.comp, out, w, h, [['u_a', S.A.t, 0], ['u_b', S.B.t, 1], ['u_c', blur > 0 ? S.C.t : S.B.t, 3], ['u_mask', maskTex, 2]],
         Object.assign({ u_size: [w, h], u_mix: blur > 0 ? Math.min(1, blur * 8) : 0, u_flash: flash, u_side: side }, cover));
@@ -11377,8 +11456,9 @@
     function pmRender(draw) {
       if (!pmGL) pmInitGL();
       const G = pmGL, P = state.portrait, w = glCanvas.width, h = glCanvas.height;
+      const k = perfLite() ? 0.7 : 1, lw = Math.round(w * k), lh = Math.round(h * k);
       const qw = Math.max(1, w >> 2), qh = Math.max(1, h >> 2);
-      pmSize(G.A, w, h); pmSize(G.B, w, h); pmSize(G.C, qw, qh); pmSize(G.D, qw, qh); pmSize(G.E, qw, qh); pmSize(G.F, qw, qh);
+      pmSize(G.A, lw, lh); pmSize(G.B, lw, lh); pmSize(G.C, qw, qh); pmSize(G.D, qw, qh); pmSize(G.E, qw, qh); pmSize(G.F, qw, qh);
       const live = state.preset, liveBrush = state.brush, main = { tex: glassTex, size: lastGlassSize, seed: lastGlassSeed }, liveSeed = glassSeed;
       const specs = { person: P.slots.person, bg: P.slots.bg };
       specs[P.target] = pmWorking();
@@ -11397,7 +11477,7 @@
           glassSeed = liveSeed;
         }
         gl.bindFramebuffer(gl.FRAMEBUFFER, o.f);
-        draw(p, Object.assign({}, getCurrentSliderValues(), sp.sliders));
+        draw(p, Object.assign({}, getCurrentSliderValues(), sp.sliders), lw, lh);
       });
       glassTex = main.tex; lastGlassSize = main.size; lastGlassSeed = main.seed;
       state.preset = live;
@@ -11411,6 +11491,7 @@
 
     state.portrait.slots = { bg: pmNewSlot(), person: pmNewSlot() };
     pmInitUI();
+    initLastUI();
 
     // ==========================================
     // 10. Initialize
