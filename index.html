@@ -10629,6 +10629,7 @@
       } catch (e) { console.warn('AI warm failed:', e); }
     }
 
+    const nextPaint = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 30))));
     function aiOverlay(text) {
       if (!ai.ui) {
         const d = document.createElement('div');
@@ -10659,9 +10660,10 @@
       for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) data[c * n + i] = d[i * 4 + c] / 255;
       show('AI 精細分割中…');
       ai.busy = new Promise(resolve => {
-        let timer = null, clock = null, label = '';
+        let timer = null, clock = null, label = '', finished = false;
         const t0 = performance.now();
         const finish = (bytes, failed) => {
+          finished = true;
           clearTimeout(timer);
           clearInterval(clock);
           if (failed) {
@@ -10689,7 +10691,7 @@
           timer = setTimeout(() => finish(null, true), 180000);
           show('AI 精細分割中…');
           if (!silent) ai.ui.querySelector('[data-role="skip"]').onclick = () => finish(null);
-          ai.worker.postMessage(aiRequest(data), [data.buffer]);
+          nextPaint().then(() => { if (!finished && ai.worker) ai.worker.postMessage(aiRequest(data), [data.buffer]); });
         } catch (e) { console.warn('AI start failed:', e); finish(null, true); }
       });
       return ai.busy;
@@ -10738,6 +10740,19 @@
       const key = seg.key, el = seg.el;
       const bytes = await aiSegment(src.el);
       if (seg.key === key && seg.el === el) aiApply(bytes);
+    }
+    async function pmStill(src) {
+      const key = seg.key, el = seg.el;
+      aiOverlay('分割中…');
+      try {
+        await nextPaint();
+        if (seg.key !== key || seg.el !== el) return aiOverlay(null);
+        segHQ(src);
+        await aiStill(src);
+      } catch (e) {
+        console.warn('still segmentation failed:', e);
+        aiOverlay(null);
+      }
     }
     // 快速拍照／拍立得：定住當下畫面，算完 AI 再真正拍下
     async function aiShutter() {
@@ -10907,11 +10922,23 @@
       if (rec.mask || !seg.model) return;
       const c = rec.rawCanvas, m = segRun(c, 0, 0, c.width, c.height);
       rec.mask = pmCellMaskFrom(Uint8Array.from(m.d, v => v * 255), m.w, m.h, 0, 0, 1, 1);
-      aiSegment(c, true).then(bytes => {
-        if (!bytes) return;
+      cellQueue.push(rec);
+      if (cellQueue.length === 1) pmCellQueueRun();
+    }
+    const cellQueue = [];
+    async function pmCellQueueRun() {
+      aiOverlay('分割各格中…');
+      await nextPaint();
+      for (let i = 0; i < cellQueue.length; i++) {
+        const rec = cellQueue[i];
+        aiOverlay(`AI 分割第 ${i + 1}/${cellQueue.length} 格…`);
+        const bytes = await aiSegment(rec.rawCanvas);
+        if (!bytes) break; // 按略過或失敗：其餘格子沿用簡易遮罩
         rec.mask = pmCellMaskFrom(aiClean(bytes), AI_SIZE, AI_SIZE, 0, 0, 1, 1);
         pmRebuildStrip();
-      });
+      }
+      cellQueue.length = 0;
+      aiOverlay(null);
     }
     function pmRebuildStrip() {
       if (cellRaf || !state.isEditingCompletedStrip) return;
@@ -11061,7 +11088,11 @@
       seg.lastRun = nowMs;
       state._segRan = true;
       try {
-        if (!live) { segHQ(src); if (state.mode !== 'demo') aiStill(src); return; }
+        if (!live) {
+          if (state.mode === 'demo') segHQ(src);
+          else { seg.done = true; pmStill(src); }
+          return;
+        }
         seg.input.getContext('2d').drawImage(src.el, 0, 0, 256, 256);
         seg.lastTs = Math.max(seg.lastTs + 1, Math.round(performance.now()));
         seg.model.segmentForVideo(seg.input, seg.lastTs, res => segResult(res, false));
