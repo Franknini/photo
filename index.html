@@ -6094,7 +6094,9 @@
         boothState.rawShots.length > 0 ||
         Boolean(state.boothPending)
       );
-      if (!opts.skipAutoFrameSync && !state.isEditingCompletedStrip) {
+      // 編輯圖片時（拍貼確認畫面除外），邊框只由上方選單決定
+      const editingPhoto = !state.boothPending && (state.mode === 'image' || state.mode === 'review');
+      if (!opts.skipAutoFrameSync && !state.isEditingCompletedStrip && !editingPhoto) {
         if (state.isEditingPolaroidShot) {
           // Lock Polaroid border while editing a captured Polaroid shot
           state.frameMode = 'polaroid';
@@ -10736,9 +10738,9 @@
       const w = document.createElement('div');
       w.className = 'relative';
       w.innerHTML = `<button id="portraitToggleBtn" type="button" class="${$('frameToggleBtn').className}"><span id="portraitLabel">一般</span> ▾</button>
-        <div id="portraitMenu" class="hidden absolute top-full left-0 mt-1.5 w-28 rounded-2xl bg-stone-950/95 border border-white/15 p-1 z-50 flex flex-col">
-          <button type="button" data-pmode="off" class="px-3 py-2 text-left text-[12px] text-stone-100">一般</button>
-          <button type="button" data-pmode="on" class="px-3 py-2 text-left text-[12px] text-stone-100">人像</button>
+        <div id="portraitMenu" class="hidden absolute top-full left-0 mt-1.5 w-48 rounded-2xl bg-stone-950/95 border border-white/15 p-1 z-50 flex flex-col">
+          <button type="button" data-pmode="off" class="px-3 py-2 text-left text-[12px] text-stone-100"><b class="block font-medium">一般</b><small class="block text-[10px] text-stone-400">整張畫面套用同一個濾鏡</small></button>
+          <button type="button" data-pmode="on" class="px-3 py-2 text-left text-[12px] text-stone-100"><b class="block font-medium">人像</b><small class="block text-[10px] text-stone-400">人物與背景分開調整，背景可虛化</small></button>
         </div>`;
       fw.after(w);
       const bar = document.createElement('div');
@@ -10761,6 +10763,12 @@
       $('sliderPortraitBlur').addEventListener('pointerdown', () => pushUndoSnapshot());
       $('sliderPortraitBlur').addEventListener('input', e => { P.blur = Number(e.target.value); $('valPortraitBlur').textContent = P.blur + '%'; });
       $('sliderPortraitBlur').addEventListener('change', pmSave);
+      // 用捕獲階段：各按鈕自己的 stopPropagation 不會擋到這裡
+      const menus = [['modeToggleBtn', 'modeMenu'], ['frameToggleBtn', 'frameMenu'], ['portraitToggleBtn', 'portraitMenu'], ['ratioToggleBtn', 'ratioMenu']];
+      document.addEventListener('click', e => {
+        if (!e.target.closest('header')) return;
+        menus.forEach(([b, m]) => { if (!$(b).contains(e.target) && !$(m).contains(e.target)) $(m).classList.add('hidden'); });
+      }, true);
       pmSyncUI();
     }
 
@@ -10770,7 +10778,7 @@
       const make = body => {
         const pr = gl.createProgram();
         gl.attachShader(pr, vs);
-        gl.attachShader(pr, compileShader(gl.FRAGMENT_SHADER, 'precision mediump float; varying vec2 v_uv;\n' + body));
+        gl.attachShader(pr, compileShader(gl.FRAGMENT_SHADER, '#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\nvarying vec2 v_uv;\n' + body));
         gl.bindAttribLocation(pr, 0, 'a_pos');
         gl.linkProgram(pr);
         return pr;
@@ -10783,18 +10791,23 @@
       const cut = make(cover + `uniform sampler2D u_a; uniform vec2 u_size;
         void main(){ float m=mask(vec2(0.0));
           for(int i=0;i<8;i++){ float a=float(i)*0.7854; m=max(m,mask(vec2(cos(a),sin(a))*3.0)); }
-          float w=1.0-smoothstep(0.05,0.35,m);
-          gl_FragColor=vec4(texture2D(u_a,gl_FragCoord.xy/u_size).rgb*w,w); }`);
+          float w=step(m,0.15);
+          gl_FragColor=vec4(texture2D(u_a,gl_FragCoord.xy/u_size).rgb,w); }`);
+      // 切掉人物留下的洞，先用周圍背景由近到遠補滿（a=1 表示已有顏色）
+      const fill = make(`uniform sampler2D u_a; uniform vec2 u_size, u_r;
+        void main(){ vec2 uv=gl_FragCoord.xy/u_size; vec4 me=texture2D(u_a,uv);
+          if(me.a>0.5){ gl_FragColor=me; return; }
+          vec3 s=vec3(0.0); float n=0.0;
+          for(int i=0;i<12;i++){ float a=float(i)*0.5236; vec4 t=texture2D(u_a,uv+vec2(cos(a),sin(a))*u_r); float k=step(0.5,t.a); s+=t.rgb*k; n+=k; }
+          gl_FragColor=n>0.0 ? vec4(s/n,1.0) : vec4(me.rgb,0.0); }`);
       const blur = make(`uniform sampler2D u_a; uniform vec2 u_size, u_r;
         void main(){ vec2 uv=gl_FragCoord.xy/u_size; vec4 s=texture2D(u_a,uv);
-          for(int i=0;i<8;i++){ float a=float(i)*0.7854; vec2 d=vec2(cos(a),sin(a))*u_r;
-            s+=texture2D(u_a,uv+d)+texture2D(u_a,uv+d*0.5); }
-          gl_FragColor=s/17.0; }`);
-      const comp = make(cover + `uniform sampler2D u_a, u_b, u_c, u_d; uniform vec2 u_size; uniform float u_mix, u_flash, u_side;
+          for(int i=0;i<8;i++){ float a=float(i)*0.7854; vec2 d=vec2(cos(a),sin(a))*u_r; s+=texture2D(u_a,uv+d)+texture2D(u_a,uv+d*0.5); }
+          gl_FragColor=vec4(s.rgb/17.0,1.0); }`);
+      const comp = make(cover + `uniform sampler2D u_a, u_b, u_c; uniform vec2 u_size; uniform float u_mix, u_flash, u_side;
         void main(){ vec2 uv=gl_FragCoord.xy/u_size; float m=mask(vec2(0.0));
           vec3 bg=texture2D(u_b,uv).rgb; vec4 c=texture2D(u_c,uv);
-          c+=texture2D(u_d,uv)*0.04; // 切掉的洞用大半徑的周圍背景補滿
-          if(c.a>0.001) bg=mix(bg,c.rgb/c.a,u_mix);
+          bg=mix(bg,c.rgb,u_mix);
           vec3 o=mix(bg,texture2D(u_a,uv).rgb,m);
           float e=u_side>0.5 ? smoothstep(0.45,0.6,m)*(1.0-smoothstep(0.85,1.0,m)) : smoothstep(0.0,0.15,m)*(1.0-smoothstep(0.4,0.55,m));
           gl_FragColor=vec4(mix(o,vec3(1.0),e*u_flash),1.0); }`);
@@ -10816,7 +10829,13 @@
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([128, 128, 0, 255]));
         return { tex: t, size: -1, seed: -1 };
       };
-      pmGL = { glass: { person: glassSlot(), bg: glassSlot() }, cut, blur, comp, mask, maskTexel: 1, A: target(), B: target(), C: target(), D: target(), E: target(), F: target() };
+      const nearest = () => {
+        const o = target();
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        return o;
+      };
+      pmGL = { fill, glass: { person: glassSlot(), bg: glassSlot() }, cut, blur, comp, mask, maskTexel: 1, A: target(), B: target(), C: target(), D: target(), E: nearest(), F: nearest() };
     }
     function pmSize(o, w, h) {
       if (o.w === w && o.h === h) return;
@@ -10877,16 +10896,19 @@
       const cover = { u_zoom: state._lastEffZoom, u_mirror: (state.mode === 'camera' && state.mirror && !window.__noMir) ? 1 : 0, u_scale: [state._lastScaleX, state._lastScaleY], u_pan: [state._lastEffPanX, state._lastEffPanY], u_maskTexel: [G.maskTexel, G.maskTexel] };
       const blur = seg.person ? P.blur / 100 : 0; // 沒有人就不虛化
       if (blur > 0) {
-        pmPass(G.cut, G.C.f, qw, qh, [['u_a', G.B.t, 0], ['u_mask', G.mask, 2]], Object.assign({ u_size: [qw, qh] }, cover));
-        const R = 0.09 * Math.min(qw, qh);
-        pmPass(G.blur, G.E.f, qw, qh, [['u_a', G.C.t, 0]], { u_size: [qw, qh], u_r: [R / qw, R / qh] });
-        pmPass(G.blur, G.F.f, qw, qh, [['u_a', G.E.t, 0]], { u_size: [qw, qh], u_r: [R * 0.6 / qw, R * 0.6 / qh] });
+        pmPass(G.cut, G.E.f, qw, qh, [['u_a', G.B.t, 0], ['u_mask', G.mask, 2]], Object.assign({ u_size: [qw, qh] }, cover));
+        let from = G.E, to = G.F;
+        for (const step of [0.012, 0.025, 0.05, 0.1, 0.2, 0.4]) {
+          const d = step * Math.min(qw, qh);
+          pmPass(G.fill, to.f, qw, qh, [['u_a', from.t, 0]], { u_size: [qw, qh], u_r: [d / qw, d / qh] });
+          [from, to] = [to, from];
+        }
         const r = blur * 0.04 * Math.min(qw, qh);
-        pmPass(G.blur, G.D.f, qw, qh, [['u_a', G.C.t, 0]], { u_size: [qw, qh], u_r: [r / qw, r / qh] });
+        pmPass(G.blur, G.D.f, qw, qh, [['u_a', from.t, 0]], { u_size: [qw, qh], u_r: [r / qw, r / qh] });
         pmPass(G.blur, G.C.f, qw, qh, [['u_a', G.D.t, 0]], { u_size: [qw, qh], u_r: [r * 0.45 / qw, r * 0.45 / qh] });
       }
       const flash = Math.max(0, 1 - (performance.now() - pmFlashAt) / 1000) * 0.85;
-      pmPass(G.comp, null, w, h, [['u_a', G.A.t, 0], ['u_b', G.B.t, 1], ['u_c', blur > 0 ? G.C.t : G.B.t, 3], ['u_d', blur > 0 ? G.F.t : G.B.t, 4], ['u_mask', G.mask, 2]],
+      pmPass(G.comp, null, w, h, [['u_a', G.A.t, 0], ['u_b', G.B.t, 1], ['u_c', blur > 0 ? G.C.t : G.B.t, 3], ['u_mask', G.mask, 2]],
         Object.assign({ u_size: [w, h], u_mix: blur > 0 ? Math.min(1, blur * 8) : 0, u_flash: flash, u_side: P.target === 'person' ? 1 : 0 }, cover));
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, glassTex);
