@@ -6772,7 +6772,19 @@
       const reader = new FileReader();
       reader.onload = ev => {
         const img = new Image();
-        img.onload = () => {
+        img.onload = function loadImported() {
+          if (state.isEditingCompletedStrip) {
+            pmConfirmImport(() => {
+              pmStripFlashEnd();
+              state.prevMode = 'demo'; // 避免離開編輯時又啟動相機，蓋掉匯入的圖
+              exitReviewMode(false);
+              state.frameMode = 'none';
+              state._autoFramePrev = null;
+              syncFrameModeUI();
+              loadImported();
+            });
+            return;
+          }
           if (state.frameMode === 'booth' && !state.isEditingCompletedStrip && state.mode !== 'review') {
             if (boothState.countdownTimer) clearInterval(boothState.countdownTimer);
             boothState.countdownTimer = null;
@@ -8459,6 +8471,8 @@
         state.stripEdit.rawStripCanvas = composeBoothStripToCanvas(rawCanvases, layoutKey, boothState.theme);
       }
       if (stripFlashWanted) pmStripFlashStart();
+      cancelAnimationFrame(rafId);
+      render(performance.now());
       if (typeof syncBoothCellHighlightUI === 'function') syncBoothCellHighlightUI();
     }
 
@@ -10995,6 +11009,25 @@
         requestAnimationFrame(step);
       };
       step();
+    }
+    function pmConfirmImport(onOk) {
+      const d = document.createElement('div');
+      d.id = 'importConfirm';
+      d.className = 'fixed inset-0 z-[95] flex items-center justify-center bg-black/70 px-6';
+      d.innerHTML = `<div class="w-full max-w-xs rounded-2xl bg-stone-900 border border-white/15 p-4 flex flex-col gap-3">
+        <div class="text-sm text-stone-100">目前的拼貼還沒儲存，要捨棄並匯入圖片嗎？</div>
+        <div class="flex gap-2">
+          <button type="button" data-act="cancel" class="flex-1 py-2 rounded-xl bg-stone-800 text-stone-200 text-sm">取消</button>
+          <button type="button" data-act="ok" class="flex-1 py-2 rounded-xl bg-amber-100 text-stone-900 text-sm font-semibold">匯入</button>
+        </div></div>`;
+      d.addEventListener('click', e => {
+        e.stopPropagation();
+        const b = e.target.closest('[data-act]');
+        if (!b) return;
+        d.remove();
+        if (b.dataset.act === 'ok') onOk();
+      });
+      document.body.appendChild(d);
     }
     // 虛化：拼貼編輯時各格獨立
     function pmFocusRec() {
