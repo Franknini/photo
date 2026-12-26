@@ -5952,7 +5952,7 @@
         polaroidTheme: state.polaroidTheme,
         boothTheme: (typeof boothState !== 'undefined' && boothState.theme) ? boothState.theme : 'cream',
         stripCells: (state.isEditingCompletedStrip && state.stripEdit && Array.isArray(state.stripEdit.rawShots))
-          ? state.stripEdit.rawShots.map(r => ({ presetId: r.presetId, sliders: { ...(r.sliders || {}) }, fxId: r.fxId || 'none', portrait: r.portrait ? JSON.parse(JSON.stringify(r.portrait)) : null }))
+          ? state.stripEdit.rawShots.map(r => ({ presetId: r.presetId, sliders: { ...(r.sliders || {}) }, fxId: r.fxId || 'none', portrait: r.portrait ? JSON.parse(JSON.stringify(r.portrait)) : null, blur: r.blur }))
           : null
       };
     }
@@ -6021,6 +6021,8 @@
               state.stripEdit.rawShots[i].presetId = cell.presetId;
               state.stripEdit.rawShots[i].sliders = { ...(cell.sliders || {}) };
               state.stripEdit.rawShots[i].fxId = cell.fxId || 'none';
+              if (cell.portrait) state.stripEdit.rawShots[i].portrait = JSON.parse(JSON.stringify(cell.portrait));
+              if (cell.blur != null) state.stripEdit.rawShots[i].blur = cell.blur;
               state.stripEdit.rawShots[i]._renderSig = '';
               state.stripEdit.rawShots[i]._fxRenderSig = '';
             }
@@ -7639,6 +7641,7 @@
     }
 
     function captureCompositeDataUrl() {
+      if (stripFlash) { pmStripFlashEnd(); cancelAnimationFrame(rafId); render(performance.now()); }
       state._pmRaw = state.portrait.mode && !state.isEditingCompletedStrip ? captureSourceCanvas() : null;
       pmRefineForCapture();
       const c = document.createElement('canvas');
@@ -7867,6 +7870,7 @@
       }
       state.fxId = cellRec.fxId || 'none';
       if (typeof syncFxUI === 'function') syncFxUI();
+      pmSyncUI();
     }
 
     function syncBoothConfigBarMode() {
@@ -8029,7 +8033,7 @@
         const idx = state.stripEdit.targetIdx;
         boothState.retakeSlotIdx = idx;
         boothState.retakeBackupRawShots = state.stripEdit.rawShots.map(r => ({
-          portrait: r.portrait, mask: r.mask,
+          portrait: r.portrait, mask: r.mask, blur: r.blur,
           rawCanvas: r.rawCanvas,
           presetId: r.presetId,
           sliders: { ...(r.sliders || {}) },
@@ -8229,7 +8233,7 @@
         if (seg.done && seg.last) mask = pmCellMaskFrom(seg.last.d, seg.last.w, seg.last.h, sx / src.w, sy / src.h, sw / src.w, sh / src.h);
       }
       return {
-        portrait, mask,
+        portrait, mask, blur: state.portrait.blur,
         rawCanvas: cv,
         presetId: state.preset ? state.preset.id : 'original_none',
         sliders: getCurrentSliderValues(),
@@ -8412,6 +8416,7 @@
     }
 
     function rebuildEditableStripCanvas(onlyThemeChange = false) {
+      pmStripFlashEnd();
       if (!state.stripEdit || !state.stripEdit.rawShots.length) return;
       const layoutKey = state.stripEdit.layout || boothState.layout;
       const cfg = BOOTH_LAYOUTS[layoutKey];
@@ -8453,6 +8458,7 @@
       if (!state.stripEdit.rawStripCanvas || onlyThemeChange) {
         state.stripEdit.rawStripCanvas = composeBoothStripToCanvas(rawCanvases, layoutKey, boothState.theme);
       }
+      if (stripFlashWanted) pmStripFlashStart();
       if (typeof syncBoothCellHighlightUI === 'function') syncBoothCellHighlightUI();
     }
 
@@ -9441,7 +9447,8 @@
           fxId: r.fxId || 'none',
           _detectedFaces: r._detectedFaces,
           portrait: r.portrait ? JSON.parse(JSON.stringify(r.portrait)) : null,
-          mask: r.mask
+          mask: r.mask,
+          blur: r.blur
         })),
         allSamePreset: allSame && (!state.portrait.mode || new Set(recs.map(r => JSON.stringify(r.portrait ? [r.portrait.bg.presetId, r.portrait.person.presetId] : [r.presetId, r.presetId]))).size === 1),
         targetIdx: (typeof initialTargetIdx === 'number' && initialTargetIdx >= 0 && initialTargetIdx < recs.length)
@@ -10016,6 +10023,7 @@
     let shutterHoverChoice = null;
 
     shutterBtnEl.addEventListener('pointerdown', e => {
+      pmStripFlashEnd();
       if (state.boothPending) { showToast('請先選擇重拍這張或確認'); return; }
       if (state.mode !== 'review' && state.mode !== 'image') return;
       e.preventDefault();
@@ -10300,7 +10308,11 @@
       el.textContent = seg.failed ? '載入失敗（點此重試）' : !seg.model ? '模型載入中…' : (seg.done && !seg.person) ? '沒偵測到人' : '就緒';
       el.style.color = seg.failed ? '#fecaca' : seg.model ? '#bbf7d0' : '#fde68a';
     }
-    async function segLoad() {
+    function segLoad() {
+      if (!seg.pending) seg.pending = segLoadNow().finally(() => { seg.pending = null; });
+      return seg.pending;
+    }
+    async function segLoadNow() {
       if (seg.model || seg.loading) return;
       seg.loading = true;
       seg.failed = false;
@@ -10778,6 +10790,7 @@
 
     function jobCompose(job, mask) {
       const { w, h } = job, qw = Math.max(1, w >> 2), qh = Math.max(1, h >> 2);
+      if (!pmGL) pmInitGL();
       if (!jobs.set) jobs.set = pmGL.makeSet();
       const S = jobs.set;
       pmSize(S.A, w, h); pmSize(S.B, w, h); pmSize(S.O, w, h); pmSize(S.C, qw, qh); pmSize(S.D, qw, qh); pmSize(S.E, qw, qh); pmSize(S.F, qw, qh);
@@ -10896,6 +10909,7 @@
       if (!P.mode || !state.stripEdit) return;
       state.stripEdit.rawShots.forEach(r => {
         const own = { presetId: r.presetId, sliders: { ...(r.sliders || {}) } };
+        if (r.blur == null) r.blur = P.blur;
         if (!r.portrait) r.portrait = { bg: own, person: { presetId: own.presetId, sliders: { ...own.sliders } } };
         const s = r.portrait[P.target];
         r.presetId = s.presetId;
@@ -10916,12 +10930,83 @@
         return plain({ rawCanvas: rec.rawCanvas, presetId: s.presetId, sliders: { ...rec.sliders, ...s.sliders }, _detectedFaces: rec._detectedFaces });
       };
       const w = rec.rawCanvas.width, h = rec.rawCanvas.height;
-      const job = { w, h, A: layer('person'), B: layer('bg'), blur: P.blur / 100, base: 0,
+      const job = { w, h, A: layer('person'), B: layer('bg'), blur: (rec.blur != null ? rec.blur : P.blur) / 100, base: 0,
         cover: { u_zoom: 1, u_mirror: 0, u_scale: [1, 1], u_pan: [0, 0], u_maskTexel: [1 / 256, 1 / 256] } };
       return jobCompose(job, rec.mask);
     }
     // 拍貼格子是否要走人像合成
-    const pmCellKey = rec => state.portrait.mode && rec.portrait ? JSON.stringify([rec.portrait, state.portrait.blur, rec.mask && rec.mask.v]) : '';
+    const pmCellKey = rec => state.portrait.mode && rec.portrait ? JSON.stringify([rec.portrait, rec.blur, rec.mask && rec.mask.v]) : '';
+
+    // ---------- 拼貼編輯：選到的格子閃白（整個人像或整個背景）----------
+    let stripFlash = null, stripFlashWanted = false;
+    function pmStripFlashEnd() {
+      const f = stripFlash;
+      if (!f) return;
+      stripFlash = null;
+      const c = f.canvas.getContext('2d');
+      c.save();
+      c.setTransform(1, 0, 0, 1, 0, 0);
+      c.globalCompositeOperation = 'copy';
+      c.drawImage(f.base, 0, 0);
+      c.restore();
+    }
+    function pmStripFlashStart() {
+      pmStripFlashEnd();
+      stripFlashWanted = false;
+      const E = state.stripEdit, canvas = state.reviewCanvas;
+      if (!E || !canvas) return;
+      const W = canvas.width, H = canvas.height, person = state.portrait.target === 'person';
+      const copy = () => Object.assign(document.createElement('canvas'), { width: W, height: H });
+      const base = copy(), over = copy(), o = over.getContext('2d');
+      base.getContext('2d').drawImage(canvas, 0, 0);
+      E.cells.forEach((cell, i) => {
+        const rec = E.rawShots[i];
+        if (!rec || !rec.mask || (typeof E.targetIdx === 'number' && E.targetIdx !== i)) return;
+        const n = rec.mask.n, m = Object.assign(document.createElement('canvas'), { width: n, height: n });
+        const id = new ImageData(n, n);
+        for (let k = 0; k < n * n; k++) {
+          const v = rec.mask.person ? rec.mask.d[k] : 0;
+          id.data[k * 4] = id.data[k * 4 + 1] = id.data[k * 4 + 2] = 255;
+          id.data[k * 4 + 3] = person ? v : 255 - v;
+        }
+        m.getContext('2d').putImageData(id, 0, 0);
+        // 與拼貼排版相同：照片以置中裁切填滿格子
+        const rx = cell.x * W, ry = cell.y * H, rw = cell.w * W, rh = cell.h * H;
+        const s = Math.max(rw / rec.rawCanvas.width, rh / rec.rawCanvas.height);
+        const dw = rec.rawCanvas.width * s, dh = rec.rawCanvas.height * s;
+        o.save();
+        o.beginPath();
+        o.rect(rx, ry, rw, rh);
+        o.clip();
+        o.drawImage(m, rx + (rw - dw) / 2, ry + (rh - dh) / 2, dw, dh);
+        o.restore();
+      });
+      const f = stripFlash = { canvas, base }, c = canvas.getContext('2d'), t0 = performance.now();
+      const step = () => {
+        if (stripFlash !== f) return;
+        const a = 1 - (performance.now() - t0) / 1000;
+        if (a <= 0 || state.reviewCanvas !== canvas) return pmStripFlashEnd();
+        c.save();
+        c.setTransform(1, 0, 0, 1, 0, 0);
+        c.drawImage(base, 0, 0);
+        c.globalAlpha = a * 0.6;
+        c.drawImage(over, 0, 0);
+        c.restore();
+        requestAnimationFrame(step);
+      };
+      step();
+    }
+    // 虛化：拼貼編輯時各格獨立
+    function pmFocusRec() {
+      if (!state.isEditingCompletedStrip || !state.stripEdit) return null;
+      const t = state.stripEdit.targetIdx;
+      return state.stripEdit.rawShots[typeof t === 'number' ? t : 0] || null;
+    }
+    function pmSetCellBlur(v) {
+      const t = state.stripEdit.targetIdx;
+      state.stripEdit.rawShots.forEach((r, i) => { if (typeof t !== 'number' || t === i) r.blur = v; });
+      pmRebuildStrip();
+    }
 
     // 每次 render 呼叫一次；state._segRan 讓同一幀不再跑人臉／手勢
     function pmSegTick(nowMs, src) {
@@ -11016,9 +11101,11 @@
       const P = state.portrait;
       if (state.isEditingCompletedStrip && state.stripEdit) {
         P.target = t;
+        pmStripFlashEnd();
         pmInitCells();
         pmStripFocus();
         pmSyncUI();
+        stripFlashWanted = true; // 等拼貼重繪完再閃
         return;
       }
       if (P.target !== t) {
@@ -11047,9 +11134,11 @@
       $('portraitTargetBar').classList.toggle('hidden', !P.mode);
       $('portraitBlurRow').classList.toggle('hidden', !P.mode);
       document.querySelectorAll('[data-ptarget]').forEach(b => b.classList.toggle('pm-on', b.dataset.ptarget === P.target));
-      $('sliderPortraitBlur').value = P.blur;
-      $('valPortraitBlur').textContent = P.blur + '%';
-      $('portraitBlurNote').textContent = P.target === 'person' ? '全部背景共用・只影響背景' : '全部背景共用';
+      const rec = pmFocusRec(), v = rec && rec.blur != null ? rec.blur : P.blur;
+      $('sliderPortraitBlur').value = v;
+      $('valPortraitBlur').textContent = v + '%';
+      const scope = !rec ? '全部背景共用' : typeof state.stripEdit.targetIdx === 'number' ? '只套用到這一格' : '套用到全部格子';
+      $('portraitBlurNote').textContent = P.target === 'person' ? scope + '・只影響背景' : scope;
     }
 
     function pmInitUI() {
@@ -11086,7 +11175,11 @@
       bar.querySelectorAll('[data-ptarget]').forEach(b => b.addEventListener('click', () => pmSetTarget(b.dataset.ptarget)));
       $('portraitStatus').addEventListener('click', () => { if (seg.failed) segLoad(); });
       $('sliderPortraitBlur').addEventListener('pointerdown', () => pushUndoSnapshot());
-      $('sliderPortraitBlur').addEventListener('input', e => { P.blur = Number(e.target.value); $('valPortraitBlur').textContent = P.blur + '%'; pmRebuildStrip(); });
+      $('sliderPortraitBlur').addEventListener('input', e => {
+        const v = Number(e.target.value);
+        $('valPortraitBlur').textContent = v + '%';
+        if (state.isEditingCompletedStrip && state.stripEdit) pmSetCellBlur(v); else P.blur = v;
+      });
       $('sliderPortraitBlur').addEventListener('change', pmSave);
       // 用捕獲階段：各按鈕自己的 stopPropagation 不會擋到這裡
       const menus = [['modeToggleBtn', 'modeMenu'], ['frameToggleBtn', 'frameMenu'], ['portraitToggleBtn', 'portraitMenu'], ['ratioToggleBtn', 'ratioMenu']];
