@@ -151,7 +151,10 @@
     body.booth-pending #boothConfirmOverlay { top: -2.25rem; bottom: -3.25rem; }
     body.booth-pending #boothHud { display: none; }
     /* 按鈕文字會被拆成 span 並在按住時替換；讓觸控目標固定是按鈕本身，放開事件才不會遺失 */
-    #compareBtn *, #ratioToggleBtn *, .ratio-btn *, #gestureQuickPill * { pointer-events: none; }
+    #compareBtn *, #ratioToggleBtn *, .ratio-btn * { pointer-events: none; }
+    #rfTools button { width: 26px; height: 24px; border-radius: 999px; background: #292524; color: #e7e5e4; font-size: 14px; }
+    #rfTools button * { pointer-events: none; }
+    #rfTools button.rf-on { background: #fde047; color: #422006; font-weight: 700; }
     .ratio-btn { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
     #ratioToggleBtn { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
     #ratioToggleBtn.ratio-free { border: 1.5px dashed #fcd34d; color: #fde68a; background-color: rgba(120, 83, 9, 0.35); }
@@ -4876,6 +4879,7 @@
       pmSegTick(nowMs, src);
       perfTick(nowMs);
       gestureWatch();
+      rfWatch();
 
       const p = (state.isEditingCompletedStrip && state.stripEdit)
         ? (PRESETS.find(x => x.id === 'original_none') || state.preset)
@@ -5933,6 +5937,7 @@
       return {
         presetId: state.preset ? state.preset.id : 'original_none',
         portrait: JSON.parse(JSON.stringify(state.portrait)),
+        pmEdit: seg.edit ? seg.edit.id : 0,
         sliders: {
           brush: state.brush,
           edge: state.edge,
@@ -5991,6 +5996,7 @@
     function applyUndoSnapshot(snap) {
       isRestoringUndo = true;
       try {
+        rfRestore(snap.pmEdit);
         if (snap.portrait) { Object.assign(state.portrait, JSON.parse(JSON.stringify(snap.portrait))); pmSyncUI(); }
         const targetPreset = PRESETS.find(x => x.id === snap.presetId) || PRESETS[0];
         selectPreset(targetPreset, { skipUndo: true, skipStripRerender: true, skipAutoFrameSync: true });
@@ -7655,6 +7661,7 @@
     }
 
     function captureCompositeDataUrl() {
+      if (rf.mode) { rf.hide = true; cancelAnimationFrame(rafId); render(performance.now()); rf.hide = false; }
       if (perfLite()) { perf.full = true; cancelAnimationFrame(rafId); render(performance.now()); perf.full = false; }
       if (stripFlash) { pmStripFlashEnd(); cancelAnimationFrame(rafId); render(performance.now()); }
       state._pmRaw = state.portrait.mode && !state.isEditingCompletedStrip ? captureSourceCanvas() : null;
@@ -10320,7 +10327,8 @@
 
     // ---------- 人像分割 ----------
     const SEG_MODEL = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite';
-    const seg = { model: null, loading: false, failed: false, key: '', done: false, person: false, miss: 0, prev: null, w: 0, h: 0, lastRun: 0, lastTs: 0, index: -1,
+    const SEG_BIG = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite';
+    const seg = { small: false, cost: 0, runs: 0, edit: null, raw: null, model: null, loading: false, failed: false, key: '', done: false, person: false, miss: 0, prev: null, w: 0, h: 0, lastRun: 0, lastTs: 0, index: -1,
       input: Object.assign(document.createElement('canvas'), { width: 256, height: 256 }) };
 
     function segPill() {
@@ -10344,7 +10352,14 @@
           baseOptions: { modelAssetPath: SEG_MODEL, delegate }, runningMode: 'VIDEO',
           outputConfidenceMasks: true, outputCategoryMask: false
         });
-        try { seg.model = await make('GPU'); }
+        let big = null;
+        if (!seg.small) {
+          try {
+            big = await v.ImageSegmenter.createFromOptions(v.fileset, { baseOptions: { modelAssetPath: SEG_BIG, delegate: 'GPU' }, runningMode: 'VIDEO', outputConfidenceMasks: true, outputCategoryMask: false });
+          } catch (e) { console.warn('Multiclass segmenter failed:', e); seg.small = true; }
+        }
+        if (big) seg.model = big;
+        else try { seg.model = await make('GPU'); }
         catch (e) { console.warn('Segmenter GPU failed, use CPU:', e); seg.model = await make('CPU'); }
         // 人物在哪個通道由標籤決定；只有一個通道時它就是人物
         const labels = seg.model.getLabels ? seg.model.getLabels() : [];
@@ -10359,6 +10374,8 @@
 
     function segUpload(data, w, h) {
       if (!pmGL) pmInitGL();
+      seg.raw = { d: data, w, h };
+      data = rfApply(data, w, h);
       seg.last = { d: data, w, h };
       gl.activeTexture(gl.TEXTURE2);
       gl.bindTexture(gl.TEXTURE_2D, pmGL.mask);
@@ -10370,10 +10387,9 @@
     }
 
     function segResult(res, still) {
-      const masks = res && res.confidenceMasks;
-      if (!masks || !masks.length) return;
-      const i = masks.length === 1 ? 0 : (seg.index >= 0 && seg.index < masks.length ? seg.index : 1);
-      const mk = masks[i], cur = mk.getAsFloat32Array(), n = cur.length;
+      const got = res && segPerson(res);
+      if (!got) return;
+      const cur = got.d, n = cur.length;
       if (!seg.prev || seg.prev.length !== n) { seg.prev = Float32Array.from(cur); seg.bytes = new Uint8Array(n); }
       let count = 0;
       for (let k = 0; k < n; k++) {
@@ -10386,7 +10402,7 @@
       // 遲滯：即時畫面連續 5 次沒人才當成沒人
       if (frac >= 0.01) { seg.miss = 0; seg.person = true; }
       else if (frac < 0.005 && (still || ++seg.miss >= 5)) seg.person = false;
-      segUpload(seg.person ? seg.bytes : new Uint8Array(n), mk.width, mk.height);
+      segUpload(seg.person ? seg.bytes : new Uint8Array(n), got.w, got.h);
       const first = !seg.done;
       seg.done = true;
       if (first || seg.shown !== seg.person) { seg.shown = seg.person; segPill(); }
@@ -10399,8 +10415,7 @@
       seg.lastTs = Math.max(seg.lastTs + 1, Math.round(performance.now()));
       let out = null;
       seg.model.segmentForVideo(seg.input, seg.lastTs, res => {
-        const ms = res.confidenceMasks, mk = ms[ms.length === 1 ? 0 : (seg.index >= 0 ? seg.index : 1)];
-        out = { d: Float32Array.from(mk.getAsFloat32Array()), w: mk.width, h: mk.height };
+        out = segPerson(res);
       });
       return out;
     }
@@ -10486,7 +10501,7 @@
       const bytes = new Uint8Array(N);
       if (person) for (let i = 0; i < N; i++) bytes[i] = p[i] * 255;
       segUpload(bytes, W, H);
-      seg.person = person;
+      seg.person = person || Boolean(seg.edit);
       seg.done = true;
       seg.shown = person;
       segPill();
@@ -10738,6 +10753,7 @@
       for (let i = 0; i < bytes.length; i += 4) if (bytes[i] > 127) count++;
       seg.person = count / (bytes.length / 4) >= 0.001;
       segUpload(seg.person ? bytes : new Uint8Array(bytes.length), AI_SIZE, AI_SIZE);
+      if (seg.edit) seg.person = true;
       seg.done = true;
       seg.shown = seg.person;
       segPill();
@@ -10756,6 +10772,7 @@
         if (seg.key !== key || seg.el !== el) return aiOverlay(null);
         segHQ(src);
         await aiStill(src);
+        aiOverlay(null);
       } catch (e) {
         console.warn('still segmentation failed:', e);
         aiOverlay(null);
@@ -11108,30 +11125,8 @@
     // 倒數中若進入精修、換邊框、關手勢或切到背景，就取消
     function gestureWatch() {
       if (gestureState.counting && (state.mode !== 'camera' || state.frameMode !== gestureState.frame || state.gestureMode === 'none' || document.hidden)) gestureCancel();
-      const pill = document.getElementById('gestureQuickPill');
-      if (!pill) return;
-      const show = state.mode === 'camera' && !state.isEditingCompletedStrip;
-      const text = state.gestureMode === 'none' ? '手勢：關' : `手勢：${(GESTURE_LABELS[state.gestureMode] || '').replace(/^\S+\s/, '')} · ${state.gestureDelaySec} 秒`;
-      if (pill.dataset.text !== text) pill.textContent = pill.dataset.text = text;
-      pill.classList.toggle('hidden', !show);
     }
     function initLastUI() {
-      const select = document.getElementById('settingsGestureSelect');
-      const pill = document.createElement('button');
-      pill.type = 'button';
-      pill.id = 'gestureQuickPill';
-      pill.className = 'hidden absolute bottom-2 left-1/2 -translate-x-1/2 z-20 px-3 py-1.5 rounded-full bg-stone-900/80 border border-white/15 text-[11px] text-stone-100 whitespace-nowrap';
-      document.getElementById('stageWrapper').appendChild(pill);
-      // 不讓取景畫面的對焦／拖移手勢搶走點擊
-      ['pointerdown', 'pointerup', 'touchstart', 'touchend', 'mousedown'].forEach(t => pill.addEventListener(t, e => e.stopPropagation(), { passive: true }));
-      pill.addEventListener('click', e => {
-        e.stopPropagation();
-        if (state.gestureMode !== 'none') savedStore.lastGesture = state.gestureMode;
-        select.value = state.gestureMode === 'none' ? (savedStore.lastGesture || 'Thumb_Up') : 'none';
-        select.dispatchEvent(new Event('change'));
-        syncSettingsUI();
-      });
-      select.addEventListener('change', () => { if (select.value !== 'none') { savedStore.lastGesture = select.value; persistSavedStore(); } });
       // 手動按快門＝取消手勢倒數
       shutterBtnEl.addEventListener('pointerdown', gestureCancel);
       const row = document.createElement('div');
@@ -11147,6 +11142,168 @@
       ps.addEventListener('change', () => { savedStore.perfMode = ps.value; persistSavedStore(); });
     }
 
+    // ---------- 人像選取微調（＋／－），只用在定格照片 ----------
+    const rf = { mode: 0, pts: null, hide: false, over: null, edits: new Map(), serial: 0, N: 768 };
+    const rfStill = () => state.portrait.mode && (state.mode === 'image' || state.mode === 'review') && !state.isEditingCompletedStrip;
+    function rfApply(data, w, h) {
+      const e = seg.edit;
+      if (!e) return data;
+      const out = new Uint8Array(w * h), N = rf.N;
+      for (let y = 0; y < h; y++) {
+        const ey = Math.min(N - 1, ((y + 0.5) / h * N) | 0);
+        for (let x = 0; x < w; x++) {
+          const k = ey * N + Math.min(N - 1, ((x + 0.5) / w * N) | 0), i = y * w + x;
+          out[i] = data[i] + (e.v[k] - data[i]) * e.w[k] / 255;
+        }
+      }
+      return out;
+    }
+    function rfRefresh() {
+      const r = seg.raw;
+      if (!r) return;
+      segUpload(r.d, r.w, r.h);
+      if (seg.edit && seg.edit.v.some(v => v > 0)) seg.person = true;
+    }
+    function rfRestore(id) {
+      if (id === undefined || id === (seg.edit ? seg.edit.id : 0)) return;
+      seg.edit = rf.edits.get(id) || null;
+      rfRefresh();
+    }
+    // 畫面座標 -> 照片內容像素（扣掉 object-contain 的留白）
+    function rfPoint(e) {
+      const r = glCanvas.getBoundingClientRect(), k = Math.min(r.width / glCanvas.width, r.height / glCanvas.height);
+      const cw = glCanvas.width * k, ch = glCanvas.height * k;
+      return { x: e.clientX - r.left - (r.width - cw) / 2, y: e.clientY - r.top - (r.height - ch) / 2, cw, ch, sx: e.clientX, sy: e.clientY };
+    }
+    function rfCommit(pts) {
+      if (!pts || pts.length < 2 || !seg.raw) return;
+      const N = rf.N, { cw, ch } = pts[0];
+      const z = Math.max(state._lastEffZoom || 1, 0.05), ax = (state._lastScaleX || 1) / z, ay = (state._lastScaleY || 1) / z;
+      const cv = () => { const c = document.createElement('canvas'); c.width = c.height = N; return c.getContext('2d', { willReadFrequently: true }); };
+      const xs = pts.map(p => p.x), ys = pts.map(p => p.y);
+      const diag = Math.hypot(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
+      let len = 0;
+      for (let i = 1; i < pts.length; i++) len += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+      // 起點和終點接近且夠長 = 畫圈
+      const loop = len > diag * 2 && Math.hypot(pts[0].x - pts[pts.length - 1].x, pts[0].y - pts[pts.length - 1].y) < diag * 0.35;
+      const paint = (fill, width) => {
+        const c = cv();
+        c.setTransform(N * ax / cw, 0, 0, N * ay / ch, N * (0.5 + (state._lastEffPanX || 0) - ax / 2), N * (0.5 + (state._lastEffPanY || 0) - ay / 2));
+        c.lineCap = c.lineJoin = 'round';
+        c.lineWidth = width;
+        c.strokeStyle = c.fillStyle = '#fff';
+        c.beginPath();
+        pts.forEach((p, i) => i ? c.lineTo(p.x, p.y) : c.moveTo(p.x, p.y));
+        if (fill) { c.closePath(); c.fill(); } else c.stroke();
+        const d = c.getImageData(0, 0, N, N).data;
+        return Float32Array.from({ length: N * N }, (_, i) => d[i * 4 + 3] / 255);
+      };
+      let region = paint(loop, 22);
+      const add = rf.mode > 0;
+      if (loop) {
+        // 圈內依顏色偵測物件：和圈外周圍很像的顏色視為不要選的部分
+        const c = cv();
+        c.drawImage(getActiveSourceDimensions().el, 0, 0, N, N);
+        const px = c.getImageData(0, 0, N, N).data, ring = paint(false, diag * 0.3);
+        const bin = i => ((px[i * 4] >> 4) << 8) | ((px[i * 4 + 1] >> 4) << 4) | (px[i * 4 + 2] >> 4);
+        const inH = new Float32Array(4096), outH = new Float32Array(4096), r = seg.raw;
+        const base = rfApply(r.d, r.w, r.h);
+        let ni = 0, no = 0;
+        for (let i = 0; i < N * N; i++) {
+          if (region[i] > 0.5) { inH[bin(i)]++; ni++; }
+          else if (ring[i] > 0.5) {
+            const person = base[(((i / N | 0) * r.h / N) | 0) * r.w + (((i % N) * r.w / N) | 0)] > 127;
+            if (person !== add) { outH[bin(i)]++; no++; }
+          }
+        }
+        if (ni && no > 50) {
+          const keep = Float32Array.from(region, (v, i) => v > 0.5 && inH[bin(i)] / ni > outH[bin(i)] / no ? 1 : 0);
+          const smooth = boxMean(keep, N, N, 3);
+          let kept = 0;
+          for (let i = 0; i < N * N; i++) { smooth[i] = region[i] > 0.5 && smooth[i] > 0.5 ? 1 : 0; kept += smooth[i]; }
+          if (kept > ni * 0.15) region = boxMean(smooth, N, N, 1);
+        }
+      }
+      pushUndoSnapshot();
+      const old = seg.edit;
+      const e = { id: ++rf.serial, v: old ? old.v.slice() : new Uint8Array(N * N), w: old ? old.w.slice() : new Uint8Array(N * N) };
+      const val = add ? 255 : 0;
+      for (let i = 0; i < N * N; i++) {
+        const a = region[i];
+        if (a <= 0.02) continue;
+        const w0 = e.w[i] / 255, w = a + w0 * (1 - a);
+        e.v[i] = (val * a + e.v[i] * w0 * (1 - a)) / w;
+        e.w[i] = w * 255;
+      }
+      rf.edits.set(e.id, e);
+      seg.edit = e;
+      rfRefresh();
+      syncUndoBtnUI();
+    }
+    function rfDrawTrail() {
+      const c = rf.over.getContext('2d');
+      c.clearRect(0, 0, rf.over.width, rf.over.height);
+      if (!rf.pts) return;
+      c.lineWidth = 4;
+      c.lineCap = c.lineJoin = 'round';
+      c.strokeStyle = rf.mode > 0 ? '#4ade80' : '#fb7185';
+      c.beginPath();
+      rf.pts.forEach((p, i) => i ? c.lineTo(p.sx, p.sy) : c.moveTo(p.sx, p.sy));
+      c.stroke();
+    }
+    function rfWatch() {
+      const box = document.getElementById('rfTools');
+      if (!box) return;
+      const still = rfStill();
+      if (!still && rf.mode) { rf.mode = 0; rf.pts = null; rfDrawTrail(); }
+      box.classList.toggle('hidden', !still);
+      box.querySelectorAll('[data-rf]').forEach(b => b.classList.toggle('rf-on', Number(b.dataset.rf) === rf.mode));
+    }
+    function rfInit() {
+      const box = document.createElement('div');
+      box.id = 'rfTools';
+      box.className = 'hidden flex items-center gap-1 pl-2 border-l border-white/20';
+      box.innerHTML = '<span class="text-[11px] text-stone-400">工具</span><button type="button" data-rf="1" aria-label="增加人像範圍">＋</button><button type="button" data-rf="-1" aria-label="減少人像範圍">－</button>';
+      document.getElementById('portraitStatus').before(box);
+      box.addEventListener('click', e => {
+        const b = e.target.closest('[data-rf]');
+        if (!b) return;
+        const v = Number(b.dataset.rf);
+        rf.mode = rf.mode === v ? 0 : v;
+        if (rf.mode) showToast(rf.mode > 0 ? '畫圈或劃線：增加人像範圍' : '畫圈或劃線：減少人像範圍');
+        rfWatch();
+      });
+      rf.over = document.createElement('canvas');
+      rf.over.className = 'fixed inset-0 z-[25] pointer-events-none';
+      document.body.appendChild(rf.over);
+      // 工具開啟時，在照片上的觸控只用來畫線，不觸發拖移、縮放或對焦
+      const grab = e => {
+        if (!rf.mode || (e.target !== glCanvas && !rf.pts)) return;
+        e.stopImmediatePropagation();
+        if (e.cancelable) e.preventDefault();
+        if (e.type === 'pointerdown' && !rf.pts) {
+          rf.over.width = innerWidth; rf.over.height = innerHeight;
+          rf.pts = [rfPoint(e)];
+          rf.id = e.pointerId;
+        } else if (rf.pts && e.pointerId === rf.id) {
+          if (e.type === 'pointermove') rf.pts.push(rfPoint(e));
+          else if (e.type === 'pointerup') { const pts = rf.pts; rf.pts = null; rfCommit(pts); }
+          else if (e.type === 'pointercancel') rf.pts = null;
+          rfDrawTrail();
+        }
+      };
+      ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'touchstart', 'touchmove', 'touchend', 'wheel'].forEach(t => window.addEventListener(t, grab, { capture: true, passive: false }));
+    }
+
+    // 取出人物機率：多類別模型 = 1 - 背景
+    function segPerson(res) {
+      const ms = res.confidenceMasks;
+      if (!ms || !ms.length) return null;
+      const multi = ms.length > 2, mk = ms[multi || ms.length === 1 ? 0 : (seg.index >= 0 ? seg.index : 1)];
+      const raw = mk.getAsFloat32Array();
+      return { d: multi ? Float32Array.from(raw, v => 1 - v) : Float32Array.from(raw), w: mk.width, h: mk.height };
+    }
+
     // 每次 render 呼叫一次；state._segRan 讓同一幀不再跑人臉／手勢
     function pmSegTick(nowMs, src) {
       state._segRan = false;
@@ -11157,7 +11314,7 @@
       const key = [state.mode, state.facingMode, src.w, src.h].join('|');
       if (key !== seg.key || src.el !== seg.el) {
         // 換來源：清掉舊遮罩，避免套在別的畫面上
-        seg.key = key; seg.el = src.el; seg.done = false; seg.person = false; seg.prev = null; seg.miss = 0; seg.lastRun = 0;
+        seg.key = key; seg.el = src.el; seg.done = false; seg.person = false; seg.prev = null; seg.miss = 0; seg.lastRun = 0; seg.edit = null; rf.edits.clear();
         segUpload(new Uint8Array([0]), 1, 1);
         if (seg.model) segPill();
       }
@@ -11174,7 +11331,18 @@
         }
         seg.input.getContext('2d').drawImage(src.el, 0, 0, 256, 256);
         seg.lastTs = Math.max(seg.lastTs + 1, Math.round(performance.now()));
+        const t0 = performance.now();
         seg.model.segmentForVideo(seg.input, seg.lastTs, res => segResult(res, false));
+        // 大模型在這台手機太慢就換回小模型
+        if (!seg.small && ++seg.runs > 5) {
+          seg.cost = seg.cost ? seg.cost * 0.9 + (performance.now() - t0) * 0.1 : performance.now() - t0;
+          if (seg.runs > 30 && seg.cost > 80) {
+            seg.small = true;
+            const old = seg.model;
+            seg.model = null;
+            setTimeout(() => { old.close(); segLoad(); }, 0);
+          }
+        }
       } catch (e) { console.warn('segment failed:', e); }
     }
 
@@ -11365,13 +11533,16 @@
         void main(){ vec2 uv=gl_FragCoord.xy/u_size; vec4 s=texture2D(u_a,uv);
           for(int i=0;i<8;i++){ float a=float(i)*0.7854; vec2 d=vec2(cos(a),sin(a))*u_r; s+=texture2D(u_a,uv+d)+texture2D(u_a,uv+d*0.5); }
           gl_FragColor=vec4(s.rgb/17.0,1.0); }`);
-      const comp = make(cover + `uniform sampler2D u_a, u_b, u_c; uniform vec2 u_size; uniform float u_mix, u_flash, u_side;
+      const comp = make(cover + `uniform sampler2D u_a, u_b, u_c; uniform vec2 u_size; uniform float u_mix, u_flash, u_side, u_edge;
         void main(){ vec2 uv=gl_FragCoord.xy/u_size; float m=mask(vec2(0.0));
           vec3 bg=texture2D(u_b,uv).rgb; vec4 c=texture2D(u_c,uv);
           bg=mix(bg,c.rgb,u_mix);
           vec3 o=mix(bg,texture2D(u_a,uv).rgb,m);
           float e=u_side>0.5 ? m : 1.0-m; // 整個人像或整個背景
-          gl_FragColor=vec4(mix(o,vec3(1.0),e*u_flash),1.0); }`);
+          o=mix(o,vec3(1.0),e*u_flash);
+          float a=mask(vec2(1.5,0.0)), b=mask(vec2(-1.5,0.0)), c2=mask(vec2(0.0,1.5)), d=mask(vec2(0.0,-1.5));
+          float line=step(0.5,max(max(a,b),max(c2,d))-min(min(a,b),min(c2,d)));
+          gl_FragColor=vec4(mix(o,vec3(1.0,0.87,0.2),line*u_edge),1.0); }`);
       const target = () => {
         const t = gl.createTexture();
         gl.bindTexture(gl.TEXTURE_2D, t);
@@ -11414,7 +11585,7 @@
       const P = state.portrait;
       if (!P.mode || state.comparing || state.isEditingCompletedStrip) return false;
       const other = P.slots[P.target === 'bg' ? 'person' : 'bg'];
-      if (performance.now() - pmFlashAt < 1000) return true; // 兩側都是原圖時也要能閃
+      if (rf.mode || performance.now() - pmFlashAt < 1000) return true; // 兩側都是原圖時也要能閃
       return !(state.preset.id === 'original_none' && other.presetId === 'original_none' && P.blur === 0);
     }
     function pmPass(prog, out, w, h, texs, uni) {
@@ -11446,7 +11617,7 @@
         if (!perfLite()) pmPass(G.blur, S.C.f, qw, qh, [['u_a', S.D.t, 0]], { u_size: [qw, qh], u_r: [r * 0.45 / qw, r * 0.45 / qh] });
       }
       pmPass(G.comp, out, w, h, [['u_a', S.A.t, 0], ['u_b', S.B.t, 1], ['u_c', blur > 0 ? S.C.t : S.B.t, 3], ['u_mask', maskTex, 2]],
-        Object.assign({ u_size: [w, h], u_mix: blur > 0 ? Math.min(1, blur * 8) : 0, u_flash: flash, u_side: side }, cover));
+        Object.assign({ u_size: [w, h], u_mix: blur > 0 ? Math.min(1, blur * 8) : 0, u_flash: flash, u_side: side, u_edge: (!out && rf.mode && !rf.hide) ? 1 : 0 }, cover));
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, glassTex);
       gl.activeTexture(gl.TEXTURE0);
@@ -11492,6 +11663,7 @@
     state.portrait.slots = { bg: pmNewSlot(), person: pmNewSlot() };
     pmInitUI();
     initLastUI();
+    rfInit();
 
     // ==========================================
     // 10. Initialize
