@@ -11209,11 +11209,8 @@
       rf.busy = true;
       let region = null;
       try {
-        await samPrepare();
-        aiOverlay('精準分割中…');
-        await nextPaint();
-        region = await samSelect(core, zone, loop);
-      } catch (e) { console.warn('SAM failed:', e); }
+        region = await rfByAI(core, zone, add);
+      } catch (e) { console.warn('refine failed:', e); }
       aiOverlay(null);
       rf.busy = false;
       if (seg.key !== key) return;
@@ -11274,7 +11271,6 @@
       const box = document.getElementById('rfTools');
       if (!box) return;
       const still = rfStill();
-      if (!still && sam.worker && !rf.busy) { sam.worker.terminate(); sam.worker = null; sam.ready = null; sam.wait.clear(); }
       if (!still && rf.mode) { rf.mode = 0; rf.pts = null; rfDrawTrail(); }
       box.classList.toggle('hidden', !still);
       box.querySelectorAll('[data-rf]').forEach(b => b.classList.toggle('rf-on', Number(b.dataset.rf) === rf.mode));
@@ -11290,7 +11286,7 @@
         if (!b) return;
         const v = Number(b.dataset.rf);
         rf.mode = rf.mode === v ? 0 : v;
-        if (rf.mode) { showToast(rf.mode > 0 ? '畫圈或劃線：增加人像範圍（雙指可縮放）' : '畫圈或劃線：減少人像範圍（雙指可縮放）'); samPrepare(); }
+        if (rf.mode) { showToast(rf.mode > 0 ? '畫圈或劃線：增加人像範圍（雙指可縮放）' : '畫圈或劃線：減少人像範圍（雙指可縮放）'); aiWarm(); }
         rfWatch();
       });
       rf.over = document.createElement('canvas');
@@ -11338,152 +11334,39 @@
       ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'touchstart', 'touchmove', 'touchend', 'wheel'].forEach(t => window.addEventListener(t, grab, { capture: true, passive: false }));
     }
 
-    // ---------- 圈選精準分割：SlimSAM-77（Apache-2.0），整張圖分析一次，之後每筆畫只需解碼 ----------
-    const SAM_URL = 'https://huggingface.co/Xenova/slimsam-77-uniform/resolve/5850ab45f587c112167512ffef949107115e26a0/onnx/';
-    const sam = { worker: null, el: null, key: '', ready: null, failed: false, wait: new Map(), id: 0 };
-    function samWorkerMain() {
-      let enc = null, dec = null, emb = null, ortUrl = '', base = '';
-      async function load(name) {
-        const url = base + name;
-        let cache = null, res = null;
-        try { cache = await caches.open('portrait-ai-v1'); res = await cache.match(url); } catch (_) { }
-        if (!res) {
-          res = await fetch(url);
-          if (!res.ok) throw new Error('HTTP ' + res.status);
-          try { if (cache) await cache.put(url, res.clone()); } catch (_) { }
-        }
-        return res.arrayBuffer();
+    // ---------- 微調：把畫到的範圍放大，沿用精細分割模型重新判斷 ----------
+    async function rfByAI(core, zone, add) {
+      const N = rf.N;
+      let x0 = N, y0 = N, x1 = 0, y1 = 0;
+      for (let i = 0; i < N * N; i++) if (zone[i] > 0.5) {
+        const x = i % N, y = (i / N) | 0;
+        if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
       }
-      async function open() {
-        const q = '_quantized', opt = { executionProviders: ['wasm'] };
-        enc = await ort.InferenceSession.create(await load(`vision_encoder${q}.onnx`), opt);
-        dec = await ort.InferenceSession.create(await load(`prompt_encoder_mask_decoder${q}.onnx`), opt);
+      if (x1 <= x0 || y1 <= y0) return null;
+      // 多留一些周圍，讓模型看得懂上下文
+      const side = v => Math.min(N, Math.max(N * 0.3, v * 1.8));
+      const w = side(x1 - x0), h = side(y1 - y0);
+      const cx = Math.max(0, Math.min(N - w, (x0 + x1 - w) / 2)), cy = Math.max(0, Math.min(N - h, (y0 + y1 - h) / 2));
+      const src = getActiveSourceDimensions(), kx = src.w / N, ky = src.h / N;
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(w * kx)); c.height = Math.max(1, Math.round(h * ky));
+      c.getContext('2d').drawImage(src.el, cx * kx, cy * ky, w * kx, h * ky, 0, 0, c.width, c.height);
+      const bytes = await aiSegment(c);
+      if (!bytes) return null;
+      const r = seg.last, out = new Float32Array(N * N);
+      let todo = 0, done = 0;
+      for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+        const i = y * N + x;
+        if (zone[i] <= 0.5) continue;
+        const u = Math.min(AI_SIZE - 1, Math.max(0, ((x + 0.5 - cx) / w * AI_SIZE) | 0));
+        const v = Math.min(AI_SIZE - 1, Math.max(0, ((y + 0.5 - cy) / h * AI_SIZE) | 0));
+        const person = bytes[v * AI_SIZE + u] / 255;
+        out[i] = add ? person : 1 - person;
+        // 畫到且目前狀態需要改變的像素，模型同意改幾成
+        const now = r.d[(((y + 0.5) / N * r.h) | 0) * r.w + (((x + 0.5) / N * r.w) | 0)] > 127;
+        if (core[i] > 0.5 && now !== add) { todo++; if (out[i] > 0.5) done++; }
       }
-      async function encode(data) {
-        const out = await enc.run({ [enc.inputNames[0]]: new ort.Tensor('float32', data, [1, 3, 1024, 1024]) });
-        const a = out[enc.outputNames[0]], b = out[enc.outputNames[1]];
-        emb = [new ort.Tensor('float32', a.data, a.dims), new ort.Tensor('float32', b.data, b.dims)];
-      }
-      let queue = Promise.resolve();
-      self.onmessage = e => {
-        queue = queue.then(async () => {
-          const m = e.data;
-          try {
-            if (m.data) {
-              ortUrl = m.ort; base = m.url; emb = null;
-              if (!self.ort) { importScripts(ortUrl + 'ort.webgpu.min.js'); ort.env.wasm.wasmPaths = ortUrl; ort.env.wasm.numThreads = 1; }
-              if (!enc) await open();
-              await encode(m.data);
-              self.postMessage({ id: m.id, ok: true });
-            } else {
-              const n = m.labels.length;
-              const out = await dec.run({
-                input_points: new ort.Tensor('float32', m.points, [1, 1, n, 2]),
-                input_labels: new ort.Tensor('int64', m.labels, [1, 1, n]),
-                image_embeddings: emb[0], image_positional_embeddings: emb[1]
-              });
-              self.postMessage({ id: m.id, ok: true, iou: Array.from(out[dec.outputNames[0]].data), masks: Float32Array.from(out[dec.outputNames[1]].data) });
-            }
-          } catch (err) { self.postMessage({ id: m.id, ok: false, error: String(err && err.message || err) }); }
-        });
-      };
-    }
-    function samCall(msg, transfer) {
-      if (!sam.worker) {
-        sam.worker = new Worker(URL.createObjectURL(new Blob([`(${samWorkerMain})()`], { type: 'text/javascript' })));
-        sam.worker.onmessage = e => { const f = sam.wait.get(e.data.id); sam.wait.delete(e.data.id); if (f) f(e.data); };
-        sam.worker.onerror = () => { sam.wait.forEach(f => f({ ok: false, error: 'worker' })); sam.wait.clear(); };
-      }
-      return new Promise(resolve => {
-        const id = ++sam.id;
-        const timer = setTimeout(() => { sam.wait.delete(id); resolve({ ok: false, error: 'timeout' }); }, 60000);
-        sam.wait.set(id, r => { clearTimeout(timer); resolve(r); });
-        sam.worker.postMessage({ ...msg, id }, transfer || []);
-      });
-    }
-    // 分析整張照片（同一張只做一次）
-    function samPrepare() {
-      const src = getActiveSourceDimensions();
-      if (sam.el === src.el && sam.key === seg.key && sam.ready) return sam.ready;
-      sam.el = src.el; sam.key = seg.key;
-      sam.ready = (async () => {
-        if (ai.busy) await ai.busy;
-        if (ai.worker) { ai.worker.terminate(); ai.worker = null; }
-        aiOverlay('分析整張照片…（第一次需下載模型）');
-        await nextPaint();
-        const k = 1024 / Math.max(src.w, src.h), w = Math.round(src.w * k), h = Math.round(src.h * k);
-        const c = document.createElement('canvas');
-        c.width = w; c.height = h;
-        const x = c.getContext('2d', { willReadFrequently: true });
-        x.drawImage(src.el, 0, 0, w, h);
-        const d = x.getImageData(0, 0, w, h).data, P = 1024 * 1024, data = new Float32Array(3 * P);
-        const mean = [0.485, 0.456, 0.406], std = [0.229, 0.224, 0.225];
-        for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) for (let n = 0; n < 3; n++)
-          data[n * P + j * 1024 + i] = (d[(j * w + i) * 4 + n] / 255 - mean[n]) / std[n];
-        const r = await samCall({ data, ort: AI_ORT, url: SAM_URL }, [data.buffer]);
-        aiOverlay(null);
-        if (!r.ok) { console.warn('SAM encode:', r.error); sam.ready = null; showToast('精準分割模型載入失敗，改用顏色判斷'); }
-        return r.ok;
-      })().catch(e => { console.warn(e); aiOverlay(null); sam.ready = null; return false; });
-      return sam.ready;
-    }
-    // points: [{u, v, label}]，回傳 3 個候選遮罩（取樣到 N×N）
-    async function samMasks(points) {
-      if (!await samPrepare()) return null;
-      const src = getActiveSourceDimensions(), k = 1024 / Math.max(src.w, src.h), N = rf.N;
-      const coords = new Float32Array(points.length * 2), labels = new BigInt64Array(points.length);
-      points.forEach((p, i) => { coords[i * 2] = p.u * src.w * k; coords[i * 2 + 1] = p.v * src.h * k; labels[i] = BigInt(p.label); });
-      const r = await samCall({ points: coords, labels });
-      if (!r.ok) { console.warn('SAM decode:', r.error); return null; }
-      const sw = src.w * k / 4, sh = src.h * k / 4; // 256 遮罩中實際照片占的範圍
-      return r.iou.map((score, c) => {
-        const m = r.masks.subarray(c * 65536, (c + 1) * 65536), out = new Float32Array(N * N);
-        for (let y = 0; y < N; y++) {
-          const fy = Math.max(0, Math.min(254.999, (y + 0.5) / N * sh - 0.5)), y0 = fy | 0, ty = fy - y0;
-          for (let x = 0; x < N; x++) {
-            const fx = Math.max(0, Math.min(254.999, (x + 0.5) / N * sw - 0.5)), x0 = fx | 0, tx = fx - x0, i = y0 * 256 + x0;
-            const v = (m[i] * (1 - tx) + m[i + 1] * tx) * (1 - ty) + (m[i + 256] * (1 - tx) + m[i + 257] * tx) * ty;
-            out[y * N + x] = Math.max(0, Math.min(1, 0.5 + v / 2)); // logit > 0 = 物件
-          }
-        }
-        return { score, m: out };
-      });
-    }
-    // 依畫的範圍挑點、挑最合適的候選結果
-    async function samSelect(core, zone, loop) {
-      const N = rf.N, pick = (test, count) => {
-        const list = [];
-        for (let y = 4; y < N; y += 8) for (let x = 4; x < N; x += 8) if (test(y * N + x)) list.push({ u: x / N, v: y / N });
-        if (list.length <= count) return list;
-        return Array.from({ length: count }, (_, i) => list[Math.floor((i + 0.5) * list.length / count)]);
-      };
-      let pos = pick(i => core[i] > 0.5, 8).map(p => ({ ...p, label: 1 }));
-      if (loop) {
-        let x0 = N, y0 = N, x1 = 0, y1 = 0;
-        for (let i = 0; i < N * N; i++) if (core[i] > 0.5) { const x = i % N, y = (i / N) | 0; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
-        const cx = (x0 + x1) / 2 / N, cy = (y0 + y1) / 2 / N, dx = (x1 - x0) * 0.15 / N, dy = (y1 - y0) * 0.15 / N;
-        pos = [[0, 0], [-1, 0], [1, 0], [0, -1], [0, 1]].map(([a, b]) => ({ u: cx + a * dx, v: cy + b * dy, label: 1 }));
-      }
-      const neg = loop ? pick(i => zone[i] < 0.5 && core.ring[i] > 0.5, 6).map(p => ({ ...p, label: 0 })) : [];
-      if (!pos.length) return null;
-      const cands = await samMasks(pos.concat(neg));
-      if (!cands) return null;
-      let best = null, bestScore = 0;
-      cands.forEach(c => {
-        let inZone = 0, total = 0, hit = 0, seeds = 0;
-        for (let i = 0; i < N * N; i++) {
-          const on = c.m[i] > 0.5;
-          if (on) { total++; if (zone[i] > 0.5) inZone++; }
-          if (core[i] > 0.5) { seeds++; if (on) hit++; }
-        }
-        if (!total || total > N * N * 0.8) return;
-        // 要蓋到畫的地方，且大部分落在畫的附近
-        // 畫圈：結果要落在圈內（物件可以比圈小很多）；畫線：要蓋到線
-        const cover = loop ? Math.min(1, total / (seeds * 0.08)) : hit / Math.max(seeds, 1);
-        const q = c.score * cover * (inZone / total);
-        if (q > bestScore) { bestScore = q; best = c.m; }
-      });
-      return bestScore > (loop ? 0.45 : 0.15) ? Float32Array.from(best, (v, i) => zone[i] > 0.5 ? v : 0) : null;
+      return todo && done / todo >= 0.4 ? out : null;
     }
 
     // 取出人物機率：多類別模型 = 1 - 背景
