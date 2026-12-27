@@ -11274,6 +11274,7 @@
       const box = document.getElementById('rfTools');
       if (!box) return;
       const still = rfStill();
+      if (!still && sam.worker && !rf.busy) { sam.worker.terminate(); sam.worker = null; sam.ready = null; sam.wait.clear(); }
       if (!still && rf.mode) { rf.mode = 0; rf.pts = null; rfDrawTrail(); }
       box.classList.toggle('hidden', !still);
       box.querySelectorAll('[data-rf]').forEach(b => b.classList.toggle('rf-on', Number(b.dataset.rf) === rf.mode));
@@ -11353,8 +11354,8 @@
         }
         return res.arrayBuffer();
       }
-      async function open(gpu) {
-        const q = gpu ? '' : '_quantized', opt = { executionProviders: [gpu ? 'webgpu' : 'wasm'] };
+      async function open() {
+        const q = '_quantized', opt = { executionProviders: ['wasm'] };
         enc = await ort.InferenceSession.create(await load(`vision_encoder${q}.onnx`), opt);
         dec = await ort.InferenceSession.create(await load(`prompt_encoder_mask_decoder${q}.onnx`), opt);
       }
@@ -11371,9 +11372,8 @@
             if (m.data) {
               ortUrl = m.ort; base = m.url; emb = null;
               if (!self.ort) { importScripts(ortUrl + 'ort.webgpu.min.js'); ort.env.wasm.wasmPaths = ortUrl; ort.env.wasm.numThreads = 1; }
-              let done = false;
-              if (self.navigator.gpu) try { if (!enc) await open(true); await encode(m.data); done = true; } catch (err) { console.warn('SAM GPU failed:', err); enc = null; }
-              if (!done) { if (!enc) await open(false); await encode(m.data); }
+              if (!enc) await open();
+              await encode(m.data);
               self.postMessage({ id: m.id, ok: true });
             } else {
               const n = m.labels.length;
@@ -11407,6 +11407,8 @@
       if (sam.el === src.el && sam.key === seg.key && sam.ready) return sam.ready;
       sam.el = src.el; sam.key = seg.key;
       sam.ready = (async () => {
+        if (ai.busy) await ai.busy;
+        if (ai.worker) { ai.worker.terminate(); ai.worker = null; }
         aiOverlay('分析整張照片…（第一次需下載模型）');
         await nextPaint();
         const k = 1024 / Math.max(src.w, src.h), w = Math.round(src.w * k), h = Math.round(src.h * k);
