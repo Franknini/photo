@@ -11300,6 +11300,7 @@
       const still = rfStill();
       if (!still && rf.mode) { rfShowSlider(false); state.rfZoom = false; rf.mode = 0; rf.pts = null; rfDrawTrail(); }
       box.classList.toggle('hidden', !still);
+      if (Math.abs(rf.mode) !== 2) rfHideCursor();
       if (!still) document.getElementById('rfKindMenu').classList.add('hidden');
       box.querySelectorAll('[data-rf]').forEach(b => b.classList.toggle('rf-on', Number(b.dataset.rf) === Math.sign(rf.mode)));
     }
@@ -11336,7 +11337,60 @@
       ['touchstart', 'click', 'mousedown'].forEach(t => box.addEventListener(t, e => e.stopPropagation(), { passive: true }));
       place();
     }
+    // 手動筆刷的圓框；筆小或手指會擋住時，在上方另一側顯示放大鏡
+    const RF_LOUPE = 130;
+    function rfHideCursor() {
+      if (rf.ring) { rf.ring.classList.add('hidden'); rf.loupe.classList.add('hidden'); }
+    }
+    function rfCursor(e, drawing) {
+      if (!rf.ring) {
+        rf.ring = document.createElement('div');
+        rf.ring.id = 'rfRing';
+        rf.ring.className = 'hidden fixed z-30 rounded-full pointer-events-none';
+        rf.ring.style.border = '1.5px solid #fff';
+        rf.ring.style.boxShadow = '0 0 0 1px rgba(0,0,0,.6)';
+        rf.loupe = document.createElement('canvas');
+        rf.loupe.id = 'rfLoupe';
+        rf.loupe.width = rf.loupe.height = RF_LOUPE * 2;
+        rf.loupe.className = 'hidden fixed z-30 rounded-full pointer-events-none border-2 border-white/80 bg-black';
+        rf.loupe.style.width = rf.loupe.style.height = RF_LOUPE + 'px';
+        document.body.append(rf.ring, rf.loupe);
+      }
+      Object.assign(rf.ring.style, { width: rf.size + 'px', height: rf.size + 'px', left: (e.clientX - rf.size / 2) + 'px', top: (e.clientY - rf.size / 2) + 'px' });
+      rf.ring.classList.remove('hidden');
+      const small = drawing && rf.size < 40;
+      rf.loupe.classList.toggle('hidden', !small);
+      if (!small) return;
+      const st = document.getElementById('stageWrapper').getBoundingClientRect(), p = rfPoint(e);
+      // 放在手指的另一側，避免擋到正在畫的地方
+      rf.loupe.style.left = (e.clientX > st.x + st.width / 2 ? st.x + 8 : st.right - RF_LOUPE - 8) + 'px';
+      rf.loupe.style.top = (st.y + 8) + 'px';
+      const view = Math.max(56, rf.size * 3), z = RF_LOUPE * 2 / view, k = glCanvas.width / p.cw;
+      const c = rf.loupe.getContext('2d');
+      c.clearRect(0, 0, RF_LOUPE * 2, RF_LOUPE * 2);
+      c.drawImage(glCanvas, (p.x - view / 2) * k, (p.y - view / 2) * k, view * k, view * k, 0, 0, RF_LOUPE * 2, RF_LOUPE * 2);
+      if (rf.pts) {
+        c.globalAlpha = 0.45;
+        c.strokeStyle = rf.mode > 0 ? '#4ade80' : '#fb7185';
+        c.lineWidth = rf.size * z;
+        c.lineCap = c.lineJoin = 'round';
+        c.beginPath();
+        rf.pts.forEach((q, i) => c[i ? 'lineTo' : 'moveTo']((q.x - p.x + view / 2) * z, (q.y - p.y + view / 2) * z));
+        c.stroke();
+        c.globalAlpha = 1;
+      }
+      c.strokeStyle = '#fff';
+      c.lineWidth = 3;
+      c.beginPath();
+      c.arc(RF_LOUPE, RF_LOUPE, rf.size / 2 * z, 0, Math.PI * 2);
+      c.stroke();
+    }
     function rfInit() {
+      // 電腦：滑鼠在照片上移動時一直顯示筆的大小
+      window.addEventListener('pointermove', e => {
+        if (e.pointerType !== 'mouse' || Math.abs(rf.mode) !== 2 || e.buttons) return;
+        if (e.target === glCanvas) rfCursor(e, false); else rfHideCursor();
+      }, { capture: true });
       rfMakeSlider();
       const box = document.createElement('div');
       box.id = 'rfTools';
@@ -11403,8 +11457,10 @@
             rf.over.width = innerWidth; rf.over.height = innerHeight;
             rf.pts = [rfPoint(e)];
             rf.id = e.pointerId;
+            if (Math.abs(rf.mode) === 2) rfCursor(e, true);
           } else if (fingers.size === 2) {
             rf.pts = null; // 第二指落下：放棄這一筆，改成縮放
+            rfHideCursor();
             pinch = { ...span(), zoom: state.zoom };
           }
         } else if (fingers.has(e.pointerId)) {
@@ -11415,9 +11471,13 @@
               setZoom(pinch.zoom * n.d / pinch.d);
               applyPanDelta(n.x - pinch.x, n.y - pinch.y);
               pinch.x = n.x; pinch.y = n.y;
-            } else if (rf.pts && e.pointerId === rf.id) rf.pts.push(rfPoint(e));
+            } else if (rf.pts && e.pointerId === rf.id) {
+              rf.pts.push(rfPoint(e));
+              if (Math.abs(rf.mode) === 2) rfCursor(e, true);
+            }
           } else if (e.type === 'pointerup' || e.type === 'pointercancel') {
             fingers.delete(e.pointerId);
+            if (e.pointerType === 'mouse' && Math.abs(rf.mode) === 2) rfCursor(e, false); else rfHideCursor();
             if (rf.pts && e.pointerId === rf.id) {
               const pts = rf.pts;
               rf.pts = null;
