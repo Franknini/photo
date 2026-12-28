@@ -152,6 +152,8 @@
     body.booth-pending #boothHud { display: none; }
     /* 按鈕文字會被拆成 span 並在按住時替換；讓觸控目標固定是按鈕本身，放開事件才不會遺失 */
     #compareBtn *, #ratioToggleBtn *, .ratio-btn * { pointer-events: none; }
+    #rfTools button.rf-kind { font-size: 11px; padding: 0 8px; }
+    #rfKindMenu * { pointer-events: auto; } #rfKindMenu button * { pointer-events: none; }
     #rfTools button { min-width: 26px; padding: 0 4px; white-space: nowrap; height: 24px; border-radius: 999px; background: #292524; color: #e7e5e4; font-size: 14px; }
     #rfTools button * { pointer-events: none; }
     #rfTools button.rf-on { background: #fde047; color: #422006; font-weight: 700; }
@@ -11143,7 +11145,7 @@
     }
 
     // ---------- 人像選取微調（＋／－），只用在定格照片 ----------
-    const rf = { mode: 0, pts: null, hide: false, over: null, edits: new Map(), serial: 0, N: 1024, size: 24 };
+    const rf = { mode: 0, pts: null, hide: false, over: null, edits: new Map(), serial: 0, N: 1024, size: 24, manual: false };
     const rfStill = () => state.portrait.mode && (state.mode === 'image' || state.mode === 'review') && !state.isEditingCompletedStrip;
     function rfApply(data, w, h) {
       const e = seg.edit;
@@ -11298,7 +11300,8 @@
       const still = rfStill();
       if (!still && rf.mode) { rfShowSlider(false); state.rfZoom = false; rf.mode = 0; rf.pts = null; rfDrawTrail(); }
       box.classList.toggle('hidden', !still);
-      box.querySelectorAll('[data-rf]').forEach(b => b.classList.toggle('rf-on', Number(b.dataset.rf) === rf.mode));
+      if (!still) document.getElementById('rfKindMenu').classList.add('hidden');
+      box.querySelectorAll('[data-rf]').forEach(b => b.classList.toggle('rf-on', Number(b.dataset.rf) === Math.sign(rf.mode)));
     }
     function rfShowSlider(on) {
       rf.slider.classList.toggle('hidden', !on);
@@ -11338,12 +11341,41 @@
       const box = document.createElement('div');
       box.id = 'rfTools';
       box.className = 'hidden flex items-center gap-1 pl-2 border-l border-white/20';
-      box.innerHTML = '<button type="button" data-rf="1" aria-label="增加人像範圍">＋</button><button type="button" data-rf="-1" aria-label="減少人像範圍">－</button><button type="button" data-rf="2" aria-label="手動增加">✎＋</button><button type="button" data-rf="-2" aria-label="手動減少">✎－</button>';
+      box.innerHTML = '<button type="button" id="rfKind" class="rf-kind"></button><button type="button" data-rf="1" aria-label="增加人像範圍">＋</button><button type="button" data-rf="-1" aria-label="減少人像範圍">－</button>';
+      const menu = document.createElement('div');
+      menu.id = 'rfKindMenu';
+      menu.className = 'hidden fixed z-50 w-44 rounded-2xl bg-stone-950/95 border border-white/15 p-1.5 flex flex-col gap-1 shadow-2xl';
+      menu.innerHTML = [['0', '智慧', '依顏色和邊緣自動判斷'], ['1', '手動', '畫哪裡就改哪裡']].map(o => `<button type="button" data-kind="${o[0]}" class="flex flex-col items-start px-3 py-2 rounded-xl text-left"><span class="text-[12px] font-semibold text-stone-100">${o[1]}</span><span class="text-[10px] text-stone-400">${o[2]}</span></button>`).join('');
+      document.body.appendChild(menu);
+      const label = () => {
+        box.querySelector('#rfKind').textContent = rf.manual ? '手動▾' : '智慧▾';
+        menu.querySelectorAll('[data-kind]').forEach(b => ['bg-amber-100/15', 'border', 'border-amber-200/35'].forEach(c => b.classList.toggle(c, (b.dataset.kind === '1') === rf.manual)));
+      };
+      label();
+      box.querySelector('#rfKind').addEventListener('click', e => {
+        e.stopPropagation();
+        menu.classList.toggle('hidden');
+        const r = e.currentTarget.getBoundingClientRect();
+        menu.style.left = Math.max(8, Math.min(innerWidth - 184, r.left)) + 'px';
+        menu.style.bottom = (innerHeight - r.top + 6) + 'px';
+      });
+      menu.addEventListener('click', e => {
+        e.stopPropagation();
+        const b = e.target.closest('[data-kind]');
+        if (!b) return;
+        rf.manual = b.dataset.kind === '1';
+        if (rf.mode) rf.mode = Math.sign(rf.mode) * (rf.manual ? 2 : 1);
+        rfShowSlider(rf.manual && rf.mode !== 0);
+        menu.classList.add('hidden');
+        label();
+        rfWatch();
+      });
+      document.addEventListener('click', () => menu.classList.add('hidden'));
       document.getElementById('portraitStatus').before(box);
       box.addEventListener('click', e => {
         const b = e.target.closest('[data-rf]');
         if (!b) return;
-        const v = Number(b.dataset.rf);
+        const v = Number(b.dataset.rf) * (rf.manual ? 2 : 1);
         const manual = Math.abs(v) === 2, open = !rf.slider.classList.contains('hidden');
         // 手動筆刷：滑桿收起來時再按一次是叫出滑桿，滑桿開著時按才是關閉工具
         rf.mode = rf.mode === v && (!manual || open) ? 0 : v;
@@ -12326,6 +12358,12 @@
       });
     }
     let lastLayerKey = '';
+    const relayer = new MutationObserver(() => {
+      const el = $('glCanvas');
+      if (state._layersE && el.style.position !== 'absolute') { lastLayerKey = ''; applyLayers(); }
+    });
+    relayer.observe($('glCanvas'), { attributes: true, attributeFilter: ['style'] });
+    if (window.ResizeObserver) new ResizeObserver(() => applyLayers()).observe($('stageWrapper'));
 
     // ---------- 編輯圖片時不能按鏡頭；原圖預覽放開要確實還原 ----------
     function syncMirrorLock() {
