@@ -5129,6 +5129,7 @@
         else if (Math.abs(_d) === 90) r = { width: r.height, height: r.width };
       }
       if (!r.width || !r.height) return;
+      if (pmLayerOn()) { pmMove(1, dxPx / r.width, -dyPx / r.height); return; }
       const sx = state._lastScaleX || 1.0;
       const sy = state._lastScaleY || 1.0;
       const z = Math.max(state.zoom, 0.05);
@@ -5172,7 +5173,7 @@
           e.touches[0].clientX - e.touches[1].clientX,
           e.touches[0].clientY - e.touches[1].clientY
         );
-        setZoom(pinchStartZoom * (dist / pinchStartDist));
+        { const z = pinchStartZoom * (dist / pinchStartDist); if (!pmZoom(z)) setZoom(z); }
         const midX = (e.touches[0].clientX + e.touches[1].clientX) * 0.5;
         const midY = (e.touches[0].clientY + e.touches[1].clientY) * 0.5;
         applyPanDelta(midX - pinchLastMidX, midY - pinchLastMidY);
@@ -5632,7 +5633,7 @@
     glCanvas.addEventListener('wheel', e => {
       e.preventDefault();
       const delta = e.deltaY < 0 ? 0.15 : -0.15;
-      setZoom(state.zoom + delta);
+      if (pmLayerOn()) { pmMove(1 + delta, 0, 0); pmL.pushed = pmL.warned = false; } else setZoom(state.zoom + delta);
     }, { passive: false });
 
     zoomPill.addEventListener('click', () => {
@@ -5958,6 +5959,7 @@
         zoom: state.zoom,
         panX: state.panX || 0,
         panY: state.panY || 0,
+        layers: { bg: [...pmL.bg], person: [...pmL.person] },
         polaroidTheme: state.polaroidTheme,
         boothTheme: (typeof boothState !== 'undefined' && boothState.theme) ? boothState.theme : 'cream',
         stripCells: (state.isEditingCompletedStrip && state.stripEdit && Array.isArray(state.stripEdit.rawShots))
@@ -6019,6 +6021,7 @@
         if (snap.crop) { state.crop = { ...snap.crop }; state.cropVisual = { top: 0, bottom: 0, left: 0, right: 0 }; }
         if (typeof snap.zoom === 'number') setZoom(snap.zoom);
         if (typeof snap.panX === 'number') state.panX = snap.panX;
+        if (snap.layers) { pmL.bg = [...snap.layers.bg]; pmL.person = [...snap.layers.person]; pmL.sig = null; }
         if (typeof snap.panY === 'number') state.panY = snap.panY;
         state.polaroidTheme = snap.polaroidTheme;
         if (typeof setBoothTheme === 'function' && snap.boothTheme) {
@@ -11468,7 +11471,7 @@
             fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
             if (pinch && fingers.size >= 2) {
               const n = span();
-              setZoom(pinch.zoom * n.d / pinch.d);
+              { const z = pinch.zoom * n.d / pinch.d; if (!pmZoom(z)) setZoom(z); }
               applyPanDelta(n.x - pinch.x, n.y - pinch.y);
               pinch.x = n.x; pinch.y = n.y;
             } else if (rf.pts && e.pointerId === rf.id) {
@@ -11550,9 +11553,97 @@
     const pmWorking = () => { const s = {}; PK.forEach(k => s[k] = state[k]); return { presetId: state.preset.id, categoryId: state.categoryId, seed: glassSeed, sliders: s }; };
     let pmGL = null, pmFlashAt = 0;
 
+    // ---- 人像雙圖層：s=縮放，x/y=位移（畫面比例，y 向上） ----
+    const pmL = { bg:[1,0,0], person:[1,0,0], sig:null, pushed:false, warned:false, last:0, prog:null, rt:null };
+    const pmMoved = () => [pmL.bg, pmL.person].some(t => t[0] !== 1 || t[1] || t[2]);
+    const pmLayerOn = () => state.portrait.mode && !rf.mode && seg.person && pmGL && pmGL.cover && !state.isEditingCompletedStrip && (state.mode === 'image' || state.mode === 'review');
+    function pmResetLayers() { pmL.bg = [1,0,0]; pmL.person = [1,0,0]; pmL.sig = null; }
+    function pmAllSync() {
+      const P = state.portrait;
+      if (!P.all || state.isEditingCompletedStrip) return;
+      const cur = pmWorking();
+      if (P.allBase && JSON.stringify(cur) === P.allBase) return;
+      P.allBase = null;
+      P.slots.bg = cur; P.slots.person = JSON.parse(JSON.stringify(cur));
+    }
+    // 目前可見的原圖縮圖；換照片或改裁切／檢視時，位置歸零
+    function pmCheckSource() {
+      if (!pmMoved()) { pmL.sig = null; return; }
+      try {
+        const src = getActiveSourceDimensions(), c = document.createElement('canvas'); c.width = c.height = 12;
+        const z = Math.max(state._lastEffZoom, 0.05), fw = state._lastScaleX / z, fh = state._lastScaleY / z, x = c.getContext('2d', { willReadFrequently: true });
+        x.drawImage(src.el, (0.5 + state._lastEffPanX - fw / 2) * src.w, (0.5 + state._lastEffPanY - fh / 2) * src.h, fw * src.w, fh * src.h, 0, 0, 12, 12);
+        const d = x.getImageData(0, 0, 12, 12).data;
+        if (!pmL.sig) pmL.sig = d;
+        else if (d.reduce((a, v, i) => a + Math.abs(v - pmL.sig[i]), 0) / d.length > 14) pmResetLayers();
+      } catch (e) {}
+    }
+    // 無殘影檢查：回傳露出的 hole 像素數與 hole 總數
+    function pmHoleCheck(bg, person) {
+      const G = pmGL, N = 128;
+      if (!pmL.prog) {
+        const vs = compileShader(gl.VERTEX_SHADER, vsSource), pr = gl.createProgram();
+        gl.attachShader(pr, vs);
+        gl.attachShader(pr, compileShader(gl.FRAGMENT_SHADER, `precision mediump float;
+          uniform sampler2D u_mask; uniform float u_zoom, u_mirror; uniform vec2 u_scale, u_pan, u_maskTexel; uniform vec3 u_bg, u_fg;
+          float dil(vec2 s){ if(s.x<0.0||s.x>1.0||s.y<0.0||s.y>1.0) return 0.0;
+            vec2 c=((vec2(s.x,1.0-s.y)-0.5)/max(u_zoom,0.05))*u_scale+0.5+u_pan; if(u_mirror>0.5)c.x=1.0-c.x;
+            float m=texture2D(u_mask,c).r;
+            for(int i=0;i<8;i++){ float a=float(i)*0.7854; m=max(m,texture2D(u_mask,c+vec2(cos(a),sin(a))*u_maskTexel*2.0).r); }
+            return step(0.5,m); }
+          void main(){ vec2 q=gl_FragCoord.xy/128.0;
+            float h=dil((q-0.5-u_bg.yz)/u_bg.x+0.5), p=dil((q-0.5-u_fg.yz)/u_fg.x+0.5);
+            gl_FragColor=vec4(h*(1.0-p),h,0.0,1.0); }`));
+        gl.bindAttribLocation(pr, 0, 'a_pos'); gl.linkProgram(pr);
+        pmL.prog = pr;
+        const t = gl.createTexture(); gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, t);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, N, N, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        pmL.rt = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, pmL.rt);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+      }
+      pmPass(pmL.prog, pmL.rt, N, N, [['u_mask', G.mask, 2]], G.cover);
+      gl.uniform3f(gl.getUniformLocation(pmL.prog, 'u_bg'), ...bg);
+      gl.uniform3f(gl.getUniformLocation(pmL.prog, 'u_fg'), ...person);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      const px = new Uint8Array(N * N * 4); gl.readPixels(0, 0, N, N, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null); program = null;
+      let bad = 0, all = 0;
+      for (let i = 0; i < px.length; i += 4) { if (px[i] > 127) bad++; if (px[i + 1] > 127) all++; }
+      return { bad, all };
+    }
+    // k=縮放倍率，dx/dy=畫面比例位移
+    function pmMove(k, dx, dy) {
+      const P = state.portrait, names = P.all ? ['bg', 'person'] : [P.target], next = { bg: pmL.bg, person: pmL.person };
+      const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+      names.forEach(n => {
+        const [s, x, y] = pmL[n], isBg = n === 'bg', ns = clamp(s * k, isBg ? 1 : 0.3, 4), r = ns / s;
+        const lim = isBg ? (ns - 1) / 2 : 0.9;
+        next[n] = [ns, clamp(x * r + dx, -lim, lim), clamp(y * r + dy, -lim, lim)];
+      });
+      if (names.every(n => next[n].every((v, i) => v === pmL[n][i]))) return;
+      const identity = [next.bg, next.person].every(t => t[0] === 1 && !t[1] && !t[2]);
+      if (!identity) {
+        const c = pmHoleCheck(next.bg, next.person);
+        if (c.bad > c.all * 0.002 + 2 && c.bad > pmHoleCheck(pmL.bg, pmL.person).bad) {
+          if (!pmL.warned && typeof showToast === 'function') showToast('會露出未知背景，暫無此功能');
+          pmL.warned = true; return;
+        }
+      }
+      if (!pmL.pushed) { pushUndoSnapshot(); pmL.pushed = true; }
+      pmL.bg = next.bg; pmL.person = next.person;
+    }
+    function pmZoom(z) { // 回傳 true 表示手勢已用在圖層上
+      if (!pmLayerOn()) return false;
+      pmMove(z / (pmL.last || state.zoom), 0, 0); pmL.last = z; return true;
+    }
+    ['touchend', 'touchcancel', 'pointerup', 'pointercancel'].forEach(t => window.addEventListener(t, () => { pmL.pushed = pmL.warned = false; pmL.last = 0; }, true));
+
+    
+
     function pmSave() {
       const P = state.portrait;
-      if (P.mode) P.slots[P.target] = pmWorking();
+      if (P.mode) { P.slots[P.target] = pmWorking(); pmAllSync(); }
       savedStore.portrait = { slots: P.slots, blur: P.blur };
       persistSavedStore();
     }
@@ -11573,6 +11664,7 @@
       const P = state.portrait;
       if (P.mode === on) return;
       pushUndoSnapshot();
+      pmAllSync(); P.all = false; pmResetLayers();
       if (on) {
         // 人像是套在目前畫面上的工具：兩側沿用現在的濾鏡。
         // 如果關閉後沒換過濾鏡，就還原兩側上次的設定。
@@ -11606,6 +11698,11 @@
     }
     function pmSetTarget(t) {
       const P = state.portrait;
+      if (t === 'all') {
+        if (!P.all) { P.all = true; P.allBase = JSON.stringify(pmWorking()); }
+        pmFlashAt = performance.now(); pmSyncUI(); return;
+      }
+      pmAllSync(); P.all = false;
       if (state.isEditingCompletedStrip && state.stripEdit) {
         P.target = t;
         pmStripFlashEnd();
@@ -11640,7 +11737,8 @@
       });
       $('portraitTargetBar').classList.toggle('hidden', !P.mode);
       $('portraitBlurRow').classList.toggle('hidden', !P.mode);
-      document.querySelectorAll('[data-ptarget]').forEach(b => b.classList.toggle('pm-on', b.dataset.ptarget === P.target));
+      document.querySelectorAll('[data-ptarget]').forEach(b => b.classList.toggle('pm-on', b.dataset.ptarget === (P.all && !state.isEditingCompletedStrip ? 'all' : P.target)));
+      document.querySelector('[data-ptarget="all"]').classList.toggle('hidden', !!state.isEditingCompletedStrip);
       const rec = pmFocusRec(), v = rec && rec.blur != null ? rec.blur : P.blur;
       $('sliderPortraitBlur').value = v;
       $('valPortraitBlur').textContent = v + '%';
@@ -11667,7 +11765,7 @@
       const bar = document.createElement('div');
       bar.id = 'portraitTargetBar';
       bar.className = 'hidden flex items-center gap-1.5';
-      bar.innerHTML = `<button type="button" data-ptarget="bg">背景</button><button type="button" data-ptarget="person">人像</button>
+      bar.innerHTML = `<button type="button" data-ptarget="bg">背景</button><button type="button" data-ptarget="all">全部</button><button type="button" data-ptarget="person">人像</button><button type="button" id="pmResetBtn" style="font-size:11px;color:#a8a29e;padding:3px 6px">重設位置</button>
         <span id="portraitStatus" class="ml-auto text-[10px] px-2 py-0.5 rounded-full bg-stone-800 text-amber-200">尚未載入</span>`;
       $('categoryBar').before(bar);
       const row = document.createElement('div');
@@ -11680,6 +11778,7 @@
       document.addEventListener('click', () => $('portraitMenu').classList.add('hidden'));
       w.querySelectorAll('[data-pmode]').forEach(b => b.addEventListener('click', () => pmSetMode(b.dataset.pmode === 'on')));
       bar.querySelectorAll('[data-ptarget]').forEach(b => b.addEventListener('click', () => pmSetTarget(b.dataset.ptarget)));
+      $('pmResetBtn').addEventListener('click', () => { if (!pmMoved()) return; pushUndoSnapshot(); (state.portrait.all ? ['bg', 'person'] : [state.portrait.target]).forEach(n => pmL[n] = [1,0,0]); });
       $('portraitStatus').addEventListener('click', () => { if (seg.failed) segLoad(); });
       $('sliderPortraitBlur').addEventListener('pointerdown', () => pushUndoSnapshot());
       $('sliderPortraitBlur').addEventListener('input', e => {
@@ -11729,12 +11828,13 @@
         void main(){ vec2 uv=gl_FragCoord.xy/u_size; vec4 s=texture2D(u_a,uv);
           for(int i=0;i<8;i++){ float a=float(i)*0.7854; vec2 d=vec2(cos(a),sin(a))*u_r; s+=texture2D(u_a,uv+d)+texture2D(u_a,uv+d*0.5); }
           gl_FragColor=vec4(s.rgb/17.0,1.0); }`);
-      const comp = make(cover + `uniform sampler2D u_a, u_b, u_c; uniform vec2 u_size; uniform float u_mix, u_flash, u_side, u_edge; uniform vec2 u_line;
-        void main(){ vec2 uv=gl_FragCoord.xy/u_size; float m=mask(vec2(0.0));
-          vec3 bg=texture2D(u_b,uv).rgb; vec4 c=texture2D(u_c,uv);
+      const comp = make(cover + `uniform sampler2D u_a, u_b, u_c; uniform vec2 u_size; uniform float u_mix, u_flash, u_side, u_edge; uniform vec2 u_line; uniform vec3 u_bg, u_fg;
+        float mk(vec2 s, vec2 o){ if(s.x<0.0||s.x>1.0||s.y<0.0||s.y>1.0) return 0.0; return texture2D(u_mask,coverUV(vec2(s.x,1.0-s.y))+o*u_maskTexel).r; }
+        void main(){ vec2 uv=gl_FragCoord.xy/u_size; vec2 pv=(uv-0.5-u_fg.yz)/u_fg.x+0.5, bv=(uv-0.5-u_bg.yz)/u_bg.x+0.5; float m=mk(pv,vec2(0.0));
+          vec3 bg=texture2D(u_b,bv).rgb; vec4 c=texture2D(u_c,bv);
           bg=mix(bg,c.rgb,u_mix);
-          vec3 o=mix(bg,texture2D(u_a,uv).rgb,m);
-          float e=u_side>0.5 ? m : 1.0-m; // 整個人像或整個背景
+          vec3 o=mix(bg,texture2D(u_a,pv).rgb,m);
+          float e=u_side>1.5 ? 1.0 : u_side>0.5 ? m : 1.0-m; // 整個人像或整個背景
           o=mix(o,vec3(1.0),e*u_flash);
           float a=mask(vec2(u_line.x,0.0)), b=mask(vec2(-u_line.x,0.0)), c2=mask(vec2(0.0,u_line.y)), d=mask(vec2(0.0,-u_line.y));
           float line=step(0.5,max(max(a,b),max(c2,d)))*(1.0-step(0.5,min(min(a,b),min(c2,d))));
@@ -11781,7 +11881,7 @@
       const P = state.portrait;
       if (!P.mode || state.comparing || state.isEditingCompletedStrip) return false;
       const other = P.slots[P.target === 'bg' ? 'person' : 'bg'];
-      if (rf.mode || performance.now() - pmFlashAt < 1000) return true; // 兩側都是原圖時也要能閃
+      if (rf.mode || pmMoved() || performance.now() - pmFlashAt < 1000) return true; // 兩側都是原圖時也要能閃
       return !(state.preset.id === 'original_none' && other.presetId === 'original_none' && P.blur === 0);
     }
     function pmPass(prog, out, w, h, texs, uni) {
@@ -11795,6 +11895,7 @@
         const loc = gl.getUniformLocation(prog, k), v = uni[k];
         if (Array.isArray(v)) gl.uniform2f(loc, v[0], v[1]); else gl.uniform1f(loc, v);
       }
+      if (pmGL && prog === pmGL.comp) { gl.uniform3f(gl.getUniformLocation(prog, 'u_bg'), ...(rf.mode || state.isEditingCompletedStrip ? [1,0,0] : pmL.bg)); gl.uniform3f(gl.getUniformLocation(prog, 'u_fg'), ...(rf.mode || state.isEditingCompletedStrip ? [1,0,0] : pmL.person)); }
       gl.drawArrays(gl.TRIANGLES, 0, 6);
       gl.activeTexture(gl.TEXTURE0);
     }
@@ -11829,6 +11930,7 @@
       const live = state.preset, liveBrush = state.brush, main = { tex: glassTex, size: lastGlassSize, seed: lastGlassSeed }, liveSeed = glassSeed;
       const specs = { person: P.slots.person, bg: P.slots.bg };
       specs[P.target] = pmWorking();
+      pmAllSync(); if (P.all) specs.bg = specs.person = pmWorking();
       [['person', G.A], ['bg', G.B]].forEach(([name, o]) => {
         const sp = specs[name], p = pmPreset(sp.presetId);
         state.preset = p;
@@ -11852,7 +11954,8 @@
       const blur = seg.person ? P.blur / 100 : 0; // 沒有人就不虛化
       G.cover = cover;
       const flash = Math.max(0, 1 - (performance.now() - pmFlashAt) / 1000) * 0.6;
-      pmComposite(G, null, w, h, G.mask, cover, blur, flash, P.target === 'person' ? 1 : 0);
+      pmCheckSource();
+      pmComposite(G, null, w, h, G.mask, cover, blur, flash, P.all ? 2 : P.target === 'person' ? 1 : 0);
       program = null; // 下一次單次繪製要重新 useProgram
     }
 
