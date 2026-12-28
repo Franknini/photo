@@ -152,7 +152,7 @@
     body.booth-pending #boothHud { display: none; }
     /* 按鈕文字會被拆成 span 並在按住時替換；讓觸控目標固定是按鈕本身，放開事件才不會遺失 */
     #compareBtn *, #ratioToggleBtn *, .ratio-btn * { pointer-events: none; }
-    #rfTools button { width: 26px; height: 24px; border-radius: 999px; background: #292524; color: #e7e5e4; font-size: 14px; }
+    #rfTools button { min-width: 26px; padding: 0 4px; white-space: nowrap; height: 24px; border-radius: 999px; background: #292524; color: #e7e5e4; font-size: 14px; }
     #rfTools button * { pointer-events: none; }
     #rfTools button.rf-on { background: #fde047; color: #422006; font-weight: 700; }
     .ratio-btn { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
@@ -5111,7 +5111,7 @@
 
     function setZoom(z) {
       const minZ = getMinZoom();
-      state.zoom = Math.max(minZ, Math.min((state.isEditingCompletedStrip && state.devRot) ? 12.0 : 4.0, z));
+      state.zoom = Math.max(minZ, Math.min(state.rfZoom ? 24.0 : (state.isEditingCompletedStrip && state.devRot) ? 12.0 : 4.0, z));
       zoomPill.textContent = zoomDisplayText();
     }
 
@@ -9636,7 +9636,7 @@
           fxOverlayCanvas.style.width = winW + 'px';
           fxOverlayCanvas.style.height = winH + 'px';
         }
-      } else {
+      } else if (!state._layersE) { // 轉向中的編輯畫面定位由轉向程式管理，這裡不可清掉
         glCanvas.style.position = '';
         glCanvas.style.left = '';
         glCanvas.style.top = '';
@@ -11143,7 +11143,7 @@
     }
 
     // ---------- 人像選取微調（＋／－），只用在定格照片 ----------
-    const rf = { mode: 0, pts: null, hide: false, over: null, edits: new Map(), serial: 0, N: 768 };
+    const rf = { mode: 0, pts: null, hide: false, over: null, edits: new Map(), serial: 0, N: 1024, size: 24 };
     const rfStill = () => state.portrait.mode && (state.mode === 'image' || state.mode === 'review') && !state.isEditingCompletedStrip;
     function rfApply(data, w, h) {
       const e = seg.edit;
@@ -11178,6 +11178,8 @@
       return { x: e.clientX - r.left - (r.width - cw) / 2, y: e.clientY - r.top - (r.height - ch) / 2, cw, ch, sx: e.clientX, sy: e.clientY };
     }
     async function rfCommit(pts) {
+      const manual = Math.abs(rf.mode) === 2;
+      if (manual && pts && pts.length === 1) pts = [pts[0], { ...pts[0], x: pts[0].x + 0.1 }]; // 點一下＝畫一個點
       if (rf.busy || !pts || pts.length < 2 || !seg.raw) return;
       const N = rf.N, { cw, ch } = pts[0];
       const z = Math.max(state._lastEffZoom || 1, 0.05), ax = (state._lastScaleX || 1) / z, ay = (state._lastScaleY || 1) / z;
@@ -11204,17 +11206,15 @@
       const add = rf.mode > 0, key = seg.key;
       // core：畫到的地方；zone：結果允許延伸的範圍；ring：範圍外圍
       const core = paint(loop, loop ? 3 : 10);
-      const zone = paint(loop, loop ? 14 : Math.max(70, diag * 0.45));
-      core.ring = paint(loop, loop ? diag * 0.3 + 30 : Math.max(150, diag));
+      const zone = paint(loop, loop ? 14 : 36);
+      core.ring = paint(loop, loop ? diag * 0.3 + 30 : 110);
       rf.busy = true;
       let region = null;
-      try {
-        region = await rfByAI(core, zone, add);
-      } catch (e) { console.warn('refine failed:', e); }
-      aiOverlay(null);
+      await new Promise(r => setTimeout(r, 0));
       rf.busy = false;
       if (seg.key !== key) return;
-      if (!region) region = rfByColor(core, zone, loop, add);
+      if (manual) region = paint(false, rf.size);
+      else region = rfSharpen(rfByColor(core, zone, loop, add));
       pushUndoSnapshot();
       const old = seg.edit;
       const e = { id: ++rf.serial, v: old ? old.v.slice() : new Uint8Array(N * N), w: old ? old.w.slice() : new Uint8Array(N * N) };
@@ -11230,6 +11230,29 @@
       seg.edit = e;
       rfRefresh();
       syncUndoBtnUI();
+    }
+    // 只套用夠確定的部分，並讓邊界貼著照片輪廓，避免出現半透明色塊
+    function rfSharpen(region) {
+      const N = rf.N, c = document.createElement('canvas');
+      c.width = c.height = N;
+      const x = c.getContext('2d', { willReadFrequently: true });
+      x.drawImage(getActiveSourceDimensions().el, 0, 0, N, N);
+      const d = x.getImageData(0, 0, N, N).data, n = N * N;
+      const I = Float32Array.from({ length: n }, (_, i) => (d[i * 4] * 0.299 + d[i * 4 + 1] * 0.587 + d[i * 4 + 2] * 0.114) / 255);
+      const p = Float32Array.from(region, v => v > 0.5 ? 1 : 0);
+      const r = 4, mI = boxMean(I, N, N, r), mp = boxMean(p, N, N, r);
+      const mII = boxMean(I.map(v => v * v), N, N, r), mIp = boxMean(I.map((v, i) => v * p[i]), N, N, r);
+      const a = new Float32Array(n), b = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        a[i] = (mIp[i] - mI[i] * mp[i]) / (mII[i] - mI[i] * mI[i] + 0.001);
+        b[i] = mp[i] - a[i] * mI[i];
+      }
+      const ma = boxMean(a, N, N, r), mb = boxMean(b, N, N, r);
+      return Float32Array.from(p, (v, i) => {
+        if (mp[i] < 0.02 || mp[i] > 0.98) return v;
+        const t = Math.max(0, Math.min(1, (ma[i] * I[i] + mb[i] - 0.3) / 0.4));
+        return t * t * (3 - 2 * t);
+      });
     }
     // 備援：比對「畫到的顏色」和「外圍的顏色」
     function rfByColor(core, zone, loop, add) {
@@ -11259,8 +11282,10 @@
     function rfDrawTrail() {
       const c = rf.over.getContext('2d');
       c.clearRect(0, 0, rf.over.width, rf.over.height);
+      c.globalAlpha = 1;
       if (!rf.pts) return;
-      c.lineWidth = 4;
+      c.lineWidth = Math.abs(rf.mode) === 2 ? rf.size : 4;
+      c.globalAlpha = Math.abs(rf.mode) === 2 ? 0.5 : 1;
       c.lineCap = c.lineJoin = 'round';
       c.strokeStyle = rf.mode > 0 ? '#4ade80' : '#fb7185';
       c.beginPath();
@@ -11271,22 +11296,61 @@
       const box = document.getElementById('rfTools');
       if (!box) return;
       const still = rfStill();
-      if (!still && rf.mode) { rf.mode = 0; rf.pts = null; rfDrawTrail(); }
+      if (!still && rf.mode) { rfShowSlider(false); state.rfZoom = false; rf.mode = 0; rf.pts = null; rfDrawTrail(); }
       box.classList.toggle('hidden', !still);
       box.querySelectorAll('[data-rf]').forEach(b => b.classList.toggle('rf-on', Number(b.dataset.rf) === rf.mode));
     }
+    function rfShowSlider(on) {
+      rf.slider.classList.toggle('hidden', !on);
+      rf.dot.classList.add('hidden');
+    }
+    function rfMakeSlider() {
+      const box = document.createElement('div');
+      box.id = 'rfSize';
+      box.className = 'hidden absolute left-2 top-1/2 -translate-y-1/2 z-30 w-10 h-48 rounded-full bg-black/45 border border-white/20';
+      box.style.touchAction = 'none';
+      box.innerHTML = '<div style="position:absolute;left:50%;top:14px;bottom:14px;width:4px;margin-left:-2px;border-radius:2px;background:rgba(255,255,255,.35);pointer-events:none"></div><div style="position:absolute;left:50%;width:22px;height:22px;margin:-11px 0 0 -11px;border-radius:50%;background:rgba(255,255,255,.9);pointer-events:none"></div>';
+      document.getElementById('stageWrapper').appendChild(box);
+      const dot = document.createElement('div');
+      dot.className = 'hidden fixed z-30 rounded-full border-2 border-white pointer-events-none';
+      dot.style.background = 'rgba(255,255,255,.25)';
+      document.body.appendChild(dot);
+      rf.slider = box;
+      rf.dot = dot;
+      const MIN = 4, MAX = 90, knob = box.lastElementChild;
+      const place = () => { const t = (rf.size - MIN) / (MAX - MIN); knob.style.top = `calc(14px + (100% - 28px) * ${1 - t})`; };
+      const move = e => {
+        const r = box.getBoundingClientRect(), t = Math.max(0, Math.min(1, (r.bottom - 14 - e.clientY) / (r.height - 28)));
+        rf.size = MIN + t * (MAX - MIN);
+        place();
+        const g = glCanvas.getBoundingClientRect();
+        Object.assign(dot.style, { width: rf.size + 'px', height: rf.size + 'px', left: (g.x + g.width / 2 - rf.size / 2) + 'px', top: (g.y + g.height / 2 - rf.size / 2) + 'px' });
+        dot.classList.remove('hidden');
+      };
+      box.addEventListener('pointerdown', e => { e.stopPropagation(); box.setPointerCapture(e.pointerId); move(e); });
+      box.addEventListener('pointermove', e => { if (box.hasPointerCapture(e.pointerId)) move(e); });
+      ['pointerup', 'pointercancel'].forEach(t => box.addEventListener(t, () => dot.classList.add('hidden')));
+      ['touchstart', 'click', 'mousedown'].forEach(t => box.addEventListener(t, e => e.stopPropagation(), { passive: true }));
+      place();
+    }
     function rfInit() {
+      rfMakeSlider();
       const box = document.createElement('div');
       box.id = 'rfTools';
       box.className = 'hidden flex items-center gap-1 pl-2 border-l border-white/20';
-      box.innerHTML = '<span class="text-[11px] text-stone-400">工具</span><button type="button" data-rf="1" aria-label="增加人像範圍">＋</button><button type="button" data-rf="-1" aria-label="減少人像範圍">－</button>';
+      box.innerHTML = '<button type="button" data-rf="1" aria-label="增加人像範圍">＋</button><button type="button" data-rf="-1" aria-label="減少人像範圍">－</button><button type="button" data-rf="2" aria-label="手動增加">✎＋</button><button type="button" data-rf="-2" aria-label="手動減少">✎－</button>';
       document.getElementById('portraitStatus').before(box);
       box.addEventListener('click', e => {
         const b = e.target.closest('[data-rf]');
         if (!b) return;
         const v = Number(b.dataset.rf);
-        rf.mode = rf.mode === v ? 0 : v;
-        if (rf.mode) { showToast(rf.mode > 0 ? '畫圈或劃線：增加人像範圍（雙指可縮放）' : '畫圈或劃線：減少人像範圍（雙指可縮放）'); aiWarm(); }
+        const manual = Math.abs(v) === 2, open = !rf.slider.classList.contains('hidden');
+        // 手動筆刷：滑桿收起來時再按一次是叫出滑桿，滑桿開著時按才是關閉工具
+        rf.mode = rf.mode === v && (!manual || open) ? 0 : v;
+        rfShowSlider(manual && rf.mode !== 0);
+        if (rf.mode && !manual) { showToast(rf.mode > 0 ? '畫圈或劃線：增加人像範圍（雙指可縮放）' : '畫圈或劃線：減少人像範圍（雙指可縮放）'); }
+        state.rfZoom = rf.mode !== 0;
+        if (!rf.mode && state.zoom > 4) setZoom(4);
         rfWatch();
       });
       rf.over = document.createElement('canvas');
@@ -11301,6 +11365,7 @@
         e.stopImmediatePropagation();
         if (e.cancelable) e.preventDefault();
         if (e.type === 'pointerdown') {
+          rfShowSlider(false);
           fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
           if (fingers.size === 1) {
             rf.over.width = innerWidth; rf.over.height = innerHeight;
@@ -11332,41 +11397,6 @@
         rfDrawTrail();
       };
       ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'touchstart', 'touchmove', 'touchend', 'wheel'].forEach(t => window.addEventListener(t, grab, { capture: true, passive: false }));
-    }
-
-    // ---------- 微調：把畫到的範圍放大，沿用精細分割模型重新判斷 ----------
-    async function rfByAI(core, zone, add) {
-      const N = rf.N;
-      let x0 = N, y0 = N, x1 = 0, y1 = 0;
-      for (let i = 0; i < N * N; i++) if (zone[i] > 0.5) {
-        const x = i % N, y = (i / N) | 0;
-        if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
-      }
-      if (x1 <= x0 || y1 <= y0) return null;
-      // 多留一些周圍，讓模型看得懂上下文
-      const side = v => Math.min(N, Math.max(N * 0.3, v * 1.8));
-      const w = side(x1 - x0), h = side(y1 - y0);
-      const cx = Math.max(0, Math.min(N - w, (x0 + x1 - w) / 2)), cy = Math.max(0, Math.min(N - h, (y0 + y1 - h) / 2));
-      const src = getActiveSourceDimensions(), kx = src.w / N, ky = src.h / N;
-      const c = document.createElement('canvas');
-      c.width = Math.max(1, Math.round(w * kx)); c.height = Math.max(1, Math.round(h * ky));
-      c.getContext('2d').drawImage(src.el, cx * kx, cy * ky, w * kx, h * ky, 0, 0, c.width, c.height);
-      const bytes = await aiSegment(c);
-      if (!bytes) return null;
-      const r = seg.last, out = new Float32Array(N * N);
-      let todo = 0, done = 0;
-      for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
-        const i = y * N + x;
-        if (zone[i] <= 0.5) continue;
-        const u = Math.min(AI_SIZE - 1, Math.max(0, ((x + 0.5 - cx) / w * AI_SIZE) | 0));
-        const v = Math.min(AI_SIZE - 1, Math.max(0, ((y + 0.5 - cy) / h * AI_SIZE) | 0));
-        const person = bytes[v * AI_SIZE + u] / 255;
-        out[i] = add ? person : 1 - person;
-        // 畫到且目前狀態需要改變的像素，模型同意改幾成
-        const now = r.d[(((y + 0.5) / N * r.h) | 0) * r.w + (((x + 0.5) / N * r.w) | 0)] > 127;
-        if (core[i] > 0.5 && now !== add) { todo++; if (out[i] > 0.5) done++; }
-      }
-      return todo && done / todo >= 0.4 ? out : null;
     }
 
     // 取出人物機率：多類別模型 = 1 - 背景
@@ -11607,15 +11637,15 @@
         void main(){ vec2 uv=gl_FragCoord.xy/u_size; vec4 s=texture2D(u_a,uv);
           for(int i=0;i<8;i++){ float a=float(i)*0.7854; vec2 d=vec2(cos(a),sin(a))*u_r; s+=texture2D(u_a,uv+d)+texture2D(u_a,uv+d*0.5); }
           gl_FragColor=vec4(s.rgb/17.0,1.0); }`);
-      const comp = make(cover + `uniform sampler2D u_a, u_b, u_c; uniform vec2 u_size; uniform float u_mix, u_flash, u_side, u_edge;
+      const comp = make(cover + `uniform sampler2D u_a, u_b, u_c; uniform vec2 u_size; uniform float u_mix, u_flash, u_side, u_edge; uniform vec2 u_line;
         void main(){ vec2 uv=gl_FragCoord.xy/u_size; float m=mask(vec2(0.0));
           vec3 bg=texture2D(u_b,uv).rgb; vec4 c=texture2D(u_c,uv);
           bg=mix(bg,c.rgb,u_mix);
           vec3 o=mix(bg,texture2D(u_a,uv).rgb,m);
           float e=u_side>0.5 ? m : 1.0-m; // 整個人像或整個背景
           o=mix(o,vec3(1.0),e*u_flash);
-          float a=mask(vec2(1.5,0.0)), b=mask(vec2(-1.5,0.0)), c2=mask(vec2(0.0,1.5)), d=mask(vec2(0.0,-1.5));
-          float line=step(0.5,max(max(a,b),max(c2,d))-min(min(a,b),min(c2,d)));
+          float a=mask(vec2(u_line.x,0.0)), b=mask(vec2(-u_line.x,0.0)), c2=mask(vec2(0.0,u_line.y)), d=mask(vec2(0.0,-u_line.y));
+          float line=step(0.5,max(max(a,b),max(c2,d)))*(1.0-step(0.5,min(min(a,b),min(c2,d))));
           gl_FragColor=vec4(mix(o,vec3(1.0,0.87,0.2),line*u_edge),1.0); }`);
       const target = () => {
         const t = gl.createTexture();
@@ -11691,7 +11721,7 @@
         if (!perfLite()) pmPass(G.blur, S.C.f, qw, qh, [['u_a', S.D.t, 0]], { u_size: [qw, qh], u_r: [r * 0.45 / qw, r * 0.45 / qh] });
       }
       pmPass(G.comp, out, w, h, [['u_a', S.A.t, 0], ['u_b', S.B.t, 1], ['u_c', blur > 0 ? S.C.t : S.B.t, 3], ['u_mask', maskTex, 2]],
-        Object.assign({ u_size: [w, h], u_mix: blur > 0 ? Math.min(1, blur * 8) : 0, u_flash: flash, u_side: side, u_edge: (!out && rf.mode && !rf.hide) ? 1 : 0 }, cover));
+        Object.assign({ u_size: [w, h], u_mix: blur > 0 ? Math.min(1, blur * 8) : 0, u_flash: flash, u_side: side, u_edge: (!out && rf.mode && !rf.hide) ? 1 : 0, u_line: [1.8 * cover.u_scale[0] / Math.max(cover.u_zoom, 0.05) / w / cover.u_maskTexel[0], 1.8 * cover.u_scale[1] / Math.max(cover.u_zoom, 0.05) / h / cover.u_maskTexel[1]] }, cover));
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, glassTex);
       gl.activeTexture(gl.TEXTURE0);
@@ -12255,12 +12285,14 @@
         }
       }
       const key = [mode, d, W, H, Math.round(cw), Math.round(ch), pf ? pf.offsetLeft + ',' + pf.offsetTop : ''].join('|');
+      if (mode === 'E' && gl && gl.style.position !== 'absolute') lastLayerKey = '';
       if (key !== lastLayerKey) {
         lastLayerKey = key;
         state._stageD = mode === 'none' ? 0 : d;
         layersF = (mode === 'F'); window.__layersF = layersF; window.__stageK = 1;
         LAYERS.forEach(id => { const el = $(id); if (el) (lastModeApplied === 'E' ? RESET : RESET_T).forEach(k => { el.style[k] = ''; }); });
         lastModeApplied = mode;
+        state._layersE = mode === 'E';
         if (mode === 'F' && cw && ch) {
           const k = Math.abs(d) === 180 ? Math.min(W / cw, H / ch) : Math.min(W / ch, H / cw);
           window.__stageK = k;
