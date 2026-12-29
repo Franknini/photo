@@ -4988,7 +4988,7 @@
             const U = e2.locs;
             gl.viewport(0, 0, lw, lh);
             gl.activeTexture(gl.TEXTURE0);
-            gl.bindTexture(gl.TEXTURE_2D, fillTex || tex);
+            gl.bindTexture(gl.TEXTURE_2D, fillTex || tex); pmL.srcTex = tex;
             gl.uniform1i(U.u_tex, 0);
             if (glassTex && U.u_glassMap) { gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, glassTex); gl.uniform1i(U.u_glassMap, 1); gl.activeTexture(gl.TEXTURE0); }
             gl.uniform2f(U.u_texel, 1.0 / src.w, 1.0 / src.h);
@@ -11976,14 +11976,16 @@
         void main(){ vec2 uv=gl_FragCoord.xy/u_size; vec4 s=texture2D(u_a,uv);
           for(int i=0;i<8;i++){ float a=float(i)*0.7854; vec2 d=vec2(cos(a),sin(a))*u_r; s+=texture2D(u_a,uv+d)+texture2D(u_a,uv+d*0.5); }
           gl_FragColor=vec4(s.rgb/17.0,1.0); }`);
-      const comp = make(cover + `uniform sampler2D u_a, u_b, u_c; uniform vec2 u_size; uniform float u_mix, u_flash, u_side, u_edge; uniform vec2 u_line; uniform vec3 u_bg, u_fg, u_bg0, u_fg0; uniform float u_z0; uniform vec2 u_pan0;
+      const comp = make(cover + `uniform sampler2D u_a, u_b, u_c; uniform vec2 u_size; uniform float u_mix, u_flash, u_side, u_edge; uniform vec2 u_line; uniform vec3 u_bg, u_fg, u_bg0, u_fg0; uniform sampler2D u_rawA, u_rawB; uniform float u_z0; uniform vec2 u_pan0;
         vec2 lay(vec2 v, vec3 L){ vec2 q=((v-0.5)/max(u_zoom,0.05))*u_scale+0.5+u_pan; return (q-0.5-L.yz*u_scale)/L.x+0.5; }
         vec2 tex(vec2 v, vec3 L, vec3 B){ vec2 q=(lay(v,L)-0.5)*B.x+B.yz*u_scale+0.5; vec2 w=(q-0.5-u_pan0)*u_z0/u_scale+0.5; return vec2(w.x,1.0-w.y); }
+        float out01(vec2 t){ return (t.x<0.0||t.x>1.0||t.y<0.0||t.y>1.0) ? 1.0 : 0.0; }
+        vec3 raw(sampler2D t, vec2 v, vec3 L){ vec2 q=lay(v,L); if(u_mirror>0.5)q.x=1.0-q.x; return texture2D(t,q).rgb; }
         float mk(vec2 v, vec3 L){ vec2 q=lay(v,L); if(q.x<0.0||q.x>1.0||q.y<0.0||q.y>1.0) return 0.0; if(u_mirror>0.5)q.x=1.0-q.x; return texture2D(u_mask,q).r; }
-        void main(){ vec2 uv=gl_FragCoord.xy/u_size; vec2 pv=tex(v_uv,u_fg,u_fg0), bv=tex(v_uv,u_bg,u_bg0); float m=mk(v_uv,u_fg);
-          vec3 bg=texture2D(u_b,bv).rgb; vec4 c=texture2D(u_c,bv);
+        void main(){ vec2 uv=gl_FragCoord.xy/u_size; vec2 pv=tex(v_uv,u_fg,u_fg0), bv=tex(v_uv,u_bg,u_bg0); float m=mk(v_uv,u_fg); float oa=out01(pv), ob=out01(bv);
+          vec3 bg=texture2D(u_b,bv).rgb; vec4 c=texture2D(u_c,bv); if(ob>0.5){ bg=raw(u_rawB,v_uv,u_bg); c=vec4(bg,c.a); }
           bg=mix(bg,c.rgb,u_mix);
-          vec3 o=mix(bg,texture2D(u_a,pv).rgb,m);
+          vec3 o=mix(bg,mix(texture2D(u_a,pv).rgb,raw(u_rawA,v_uv,u_fg),oa),m);
           float e=u_side>0.5 ? m : 1.0-m; // 整個人像或整個背景
           o=mix(o,vec3(1.0),e*u_flash);
           float a=mask(vec2(u_line.x,0.0)), b=mask(vec2(-u_line.x,0.0)), c2=mask(vec2(0.0,u_line.y)), d=mask(vec2(0.0,-u_line.y));
@@ -12047,6 +12049,7 @@
       }
       if (pmGL && prog === pmGL.comp) { const id = [1, 0, 0], off = rf.mode || state.isEditingCompletedStrip, k = pmL.baked || { bg: id, person: id, z: 1, pan: [0, 0] }, u = n => gl.getUniformLocation(prog, n);
         [['u_bg', pmL.bg], ['u_fg', pmL.person], ['u_bg0', k.bg], ['u_fg0', k.person]].forEach(([n, v]) => gl.uniform3f(u(n), ...(off ? id : v)));
+        [['u_rawA', pmL.srcTex, 4], ['u_rawB', pmL.fill && !rf.mode ? pmL.fill.tex : pmL.srcTex, 5]].forEach(([n, t, i]) => { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, t); gl.uniform1i(u(n), i); });
         gl.uniform1f(u('u_z0'), k.z); gl.uniform2f(u('u_pan0'), ...k.pan); }
       gl.drawArrays(gl.TRIANGLES, 0, 6);
       gl.activeTexture(gl.TEXTURE0);
@@ -12082,11 +12085,15 @@
       const live = state.preset, liveBrush = state.brush, main = { tex: glassTex, size: lastGlassSize, seed: lastGlassSeed }, liveSeed = glassSeed;
       const specs = { person: P.slots.person, bg: P.slots.bg };
       specs[P.target] = pmWorking();
-      const reuse = pmL.busy && pmL.baked && pmL.baked.w === lw && pmL.baked.h === lh;
+      const keys = pmL.keys || (pmL.keys = {});
       const id = [1, 0, 0], Lb = rf.mode ? id : [...pmL.bg], Lf = rf.mode ? id : [...pmL.person];
       const bgTex = rf.mode ? null : pmFillTex();
       if (rf.mode && pmL.fill) pmL.stale = true; else if (pmL.stale && !rf.mode) pmInpaint(); // 改過選取範圍就重補
-      if (!reuse) [['person', G.A], ['bg', G.B]].forEach(([name, o]) => {
+      [['person', G.A], ['bg', G.B]].forEach(([name, o]) => {
+        // 手勢中只重畫位置或檢視有變的那一層，另一層沿用
+        const key = JSON.stringify([name === 'bg' ? Lb : Lf, state._lastEffZoom, state._lastEffPanX, state._lastEffPanY, lw, lh]);
+        if (pmL.busy && keys[name] === key) return;
+        keys[name] = key;
         const sp = specs[name], p = pmPreset(sp.presetId);
         state.preset = p;
         glassTex = main.tex;
@@ -12110,7 +12117,7 @@
       G.cover = cover;
       const flash = Math.max(0, 1 - (performance.now() - pmFlashAt) / 1000) * 0.6;
       pmCheckSource();
-      if (!reuse) pmL.baked = { w: lw, h: lh, bg: Lb, person: Lf, z: cover.u_zoom, pan: cover.u_pan };
+      pmL.baked = { w: lw, h: lh, bg: Lb, person: Lf, z: cover.u_zoom, pan: cover.u_pan };
       pmComposite(G, null, w, h, G.mask, cover, blur, flash, P.target === 'person' ? 1 : 0);
       program = null; // 下一次單次繪製要重新 useProgram
     }
