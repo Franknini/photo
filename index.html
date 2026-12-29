@@ -11892,6 +11892,65 @@
       e.preventDefault(); e.stopImmediatePropagation();
       if (type === 'click') showToast(box.dataset.why);
     }, true));
+    // ---- 重拍背景：相機即時畫面放在人像下方 ----
+    // 依目前位置把人像去背疊好（畫面座標）
+    function pmCutout(ow, oh) {
+      const src = getActiveSourceDimensions(), out = pmCanvas(ow, oh), ox = out.getContext('2d');
+      const sc = [state._lastScaleX, state._lastScaleY], pan = [state._lastEffPanX, state._lastEffPanY], z = state._lastEffZoom;
+      const list = pmL.people || [{ img: null, L: pmL.person, data: pmMaskPixels(512, 0), mask: { width: 512, height: 512 } }];
+      list.forEach(o => {
+        const N = o.mask.width, M = o.mask.height, m = pmCanvas(N, M), d = new ImageData(N, M);
+        for (let i = 0; i < N * M; i++) d.data[i * 4 + 3] = o.data[i * 4];
+        m.getContext('2d').putImageData(d, 0, 0);
+        const k = Math.min(1, 1280 / Math.max(src.w, src.h)), c = pmCanvas(Math.round(src.w * k), Math.round(src.h * k)), x = c.getContext('2d');
+        x.drawImage(o.img || src.el, 0, 0, c.width, c.height); x.globalCompositeOperation = 'destination-in'; x.drawImage(m, 0, 0, c.width, c.height);
+        const [px, py] = [0, 1].map(i => (-0.5 * o.L[0] + o.L[i + 1] * sc[i] - pan[i]) * z / sc[i] + 0.5);
+        ox.drawImage(c, px * ow, py * oh, o.L[0] * z / sc[0] * ow, o.L[0] * z / sc[1] * oh);
+      });
+      return out;
+    }
+    async function pmRetakeBg() {
+      if (!seg.settled || !seg.person || !pmGL || !pmGL.cover) { showToast('無偵測到人像'); return; }
+      if (pmL.cancel) pmL.cancel();
+      const r = glCanvas.getBoundingClientRect(), aspect = glCanvas.width / glCanvas.height;
+      const ow = Math.round(Math.min(1600, glCanvas.width)), oh = Math.round(ow / aspect);
+      const o = document.createElement('div');
+      o.style.cssText = 'position:fixed;inset:0;z-index:9997;background:#000;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:24px';
+      const box = document.createElement('div'); box.style.cssText = 'position:relative;overflow:hidden;width:' + r.width + 'px;height:' + r.width / aspect + 'px;max-height:75vh';
+      const video = document.createElement('video'); video.muted = true; video.playsInline = true; video.autoplay = true;
+      video.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;object-fit:cover';
+      const person = pmCutout(ow, oh); person.style.cssText = 'position:absolute;inset:0;width:100%;height:100%';
+      box.append(video, person);
+      const row = document.createElement('div'); row.style.cssText = 'display:flex;gap:28px;align-items:center';
+      let stream = null, facing = 'environment', closed = false;
+      const stop = () => stream && stream.getTracks().forEach(t => t.stop());
+      const close = () => { closed = true; stop(); o.remove(); };
+      const open = async () => {
+        stop();
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing, width: { ideal: 1920 }, height: { ideal: 1440 } }, audio: false });
+          if (closed) return stop();
+          video.srcObject = stream; video.style.transform = facing === 'user' ? 'scaleX(-1)' : '';
+          await video.play();
+        } catch (e) { close(); showToast('無法開啟相機'); }
+      };
+      const shoot = () => {
+        if (!video.videoWidth) return;
+        const c = pmCanvas(ow, oh), x = c.getContext('2d'), k = Math.max(ow / video.videoWidth, oh / video.videoHeight), w = video.videoWidth * k, h = video.videoHeight * k;
+        if (facing === 'user') { x.translate(ow, 0); x.scale(-1, 1); }
+        x.drawImage(video, (ow - w) / 2, (oh - h) / 2, w, h);
+        close(); pushUndoSnapshot();
+        pmSetBg((cx, l, t, bw, bh) => cx.drawImage(c, l, t, bw, bh));
+      };
+      [['取消', close], ['', shoot], ['翻轉', () => { facing = facing === 'user' ? 'environment' : 'user'; open(); }]].forEach(([t, run]) => {
+        const b = document.createElement('button'); b.type = 'button'; b.textContent = t; b.onclick = run;
+        b.style.cssText = t ? 'color:#fef3c7;font-size:14px;padding:10px 16px' : 'width:68px;height:68px;border-radius:50%;background:#fef3c7;border:4px solid #fbbf24';
+        if (!t) b.setAttribute('aria-label', '拍攝背景');
+        row.appendChild(b);
+      });
+      o.append(box, row); document.body.appendChild(o);
+      open();
+    }
     function pmResetLayers() { pmL.bg = [1,0,0]; pmL.person = [1,0,0]; pmL.sig = null; if (pmL.fill) { gl.deleteTexture(pmL.fill.tex); pmL.fill = null; } pmL.stale = false; pmL.people = null; if (pmL.sel) pmSelect(null); }
     // 目前可見的原圖縮圖；換照片或改裁切／檢視時，位置歸零
     function pmCheckSource() {
@@ -12081,6 +12140,7 @@
       $('portraitBlurRow').classList.toggle('hidden', !P.mode);
       document.querySelectorAll('[data-ptarget]').forEach(b => b.classList.toggle('pm-on', b.dataset.ptarget === P.target));
       document.querySelectorAll('[data-ptarget]').forEach(b => { const solo = P.solo && b.dataset.ptarget === P.target; b.style.outline = solo ? '2px dashed #fbbf24' : ''; b.style.outlineOffset = '-2px'; b.textContent = (b.dataset.ptarget === 'bg' ? '背景' : '人像') + (solo ? ' ✥單獨' : ''); });
+      const retake = document.getElementById('pmRetakeBtn'); if (retake) retake.style.display = P.target === 'bg' && !state.isEditingCompletedStrip && (state.mode === 'image' || state.mode === 'review') ? '' : 'none';
       const tools = document.getElementById('rfTools'); if (tools) { const why = pmL.fill && pmL.fill.custom && P.target === 'bg' ? '換過的背景不能用＋／－修改' : pmL.people && P.target === 'person' ? '已拆成多位人像，暫時不能用＋／－修改範圍' : '';
         tools.style.opacity = why ? '0.4' : ''; tools.dataset.why = why; }
       const rec = pmFocusRec(), v = rec && rec.blur != null ? rec.blur : P.blur;
@@ -12110,7 +12170,7 @@
       bar.id = 'portraitTargetBar';
       bar.className = 'hidden flex flex-nowrap items-center gap-1.5 overflow-x-auto whitespace-nowrap [&>*]:shrink-0';
       bar.style.cssText = 'user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;scrollbar-width:none';
-      bar.innerHTML = `<button type="button" data-ptarget="bg">背景</button><button type="button" data-ptarget="person">人像</button><button type="button" id="pmResetBtn" style="font-size:11px;color:#a8a29e;padding:3px 6px;text-decoration:underline;text-underline-offset:4px">重設位置</button>
+      bar.innerHTML = `<button type="button" data-ptarget="bg">背景</button><button type="button" data-ptarget="person">人像</button><button type="button" id="pmResetBtn" style="font-size:11px;color:#a8a29e;padding:3px 6px;text-decoration:underline;text-underline-offset:4px">重設位置</button><button type="button" id="pmRetakeBtn" style="font-size:11px;color:#a8a29e;padding:3px 6px;text-decoration:underline;text-underline-offset:4px">重拍背景</button>
         <span id="portraitStatus" class="ml-auto text-[10px] px-2 py-0.5 rounded-full bg-stone-800 text-amber-200">尚未載入</span>`;
       $('categoryBar').before(bar);
       const row = document.createElement('div');
@@ -12131,6 +12191,7 @@
         b.addEventListener('contextmenu', e => e.preventDefault());
         b.addEventListener('click', () => { if (held) return; P.solo = false; pmSetTarget(b.dataset.ptarget); });
       });
+      $('pmRetakeBtn').addEventListener('click', pmRetakeBg);
       $('pmResetBtn').addEventListener('click', () => { if (!pmMoved()) return; pushUndoSnapshot(); (state.portrait.solo ? [state.portrait.target] : ['bg', 'person']).forEach(n => pmL[n] = [1,0,0]); if (pmL.people && (!state.portrait.solo || state.portrait.target === 'person')) pmL.people.forEach(o => { if (!pmL.sel || o === pmL.sel) o.L = [1,0,0]; }); });
       $('portraitStatus').addEventListener('click', () => { if (seg.failed) segLoad(); });
       $('sliderPortraitBlur').addEventListener('pointerdown', () => pushUndoSnapshot());
