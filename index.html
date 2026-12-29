@@ -11558,27 +11558,27 @@
     const pmL = { bg:[1,0,0], person:[1,0,0], sig:null, busy:false, baked:null, hole:null, pushed:false, warned:false, last:0, prog:null, rt:null };
     const pmMoved = () => [pmL.bg, pmL.person].some(t => t[0] !== 1 || t[1] || t[2]);
     const pmLayerOn = () => state.portrait.mode && state.portrait.solo && !rf.mode && seg.person && pmGL && pmGL.cover && !state.isEditingCompletedStrip && (state.mode === 'image' || state.mode === 'review');
-    // ---- AI 補背景（MI-GAN，裝置端執行） ----
-    const PM_FILL_URL = 'https://huggingface.co/andraniksargsyan/migan/resolve/main/migan_pipeline_v2.onnx';
+    // ---- AI 補背景（LaMa 壓縮版，裝置端執行） ----
+    const PM_FILL_URL = 'https://huggingface.co/othytenk/lama-int4-int8/resolve/main/lama_int4_int8_r4.onnx';
     function pmFillWorkerMain() {
       let session = null;
       onmessage = async ({ data: d }) => {
         try {
           if (!session) {
-            importScripts(d.ort + 'ort.webgpu.min.js'); ort.env.wasm.wasmPaths = d.ort; ort.env.wasm.numThreads = 1;
+            importScripts(d.ort + 'ort.wasm.min.js'); ort.env.wasm.wasmPaths = d.ort; ort.env.wasm.numThreads = 1;
             let cache = null, res = null;
             try { cache = await caches.open('portrait-ai-v1'); res = await cache.match(d.url); } catch (_) {}
             if (!res) {
-              postMessage({ msg: '下載補圖模型中（約 28 MB）…' });
+              postMessage({ msg: '下載補圖模型中（約 37 MB）…' });
               res = await fetch(d.url); if (!res.ok) throw new Error('下載失敗 ' + res.status);
               if (cache) try { await cache.put(d.url, res.clone()); } catch (_) {}
             }
-            session = await ort.InferenceSession.create(await res.arrayBuffer(), { executionProviders: ['wasm'] });
+            session = await ort.InferenceSession.create(await res.arrayBuffer(), { executionProviders: ['wasm'], extra: { session: { disable_quant_qdq: '1' } } });
           }
-          postMessage({ msg: 'AI 補背景中…' });
+          postMessage({ msg: 'AI 補背景中，可能要數十秒…' });
           const feed = {};
-          feed[session.inputNames[0]] = new ort.Tensor('uint8', d.image, [1, 3, d.h, d.w]);
-          feed[session.inputNames[1]] = new ort.Tensor('uint8', d.mask, [1, 1, d.h, d.w]);
+          feed[session.inputNames[0]] = new ort.Tensor('float32', d.image, [1, 3, d.h, d.w]);
+          feed[session.inputNames[1]] = new ort.Tensor('float32', d.mask, [1, 1, d.h, d.w]);
           const out = (await session.run(feed))[session.outputNames[0]].data;
           postMessage({ out });
         } catch (e) { postMessage({ error: String(e && e.message || e) }); }
@@ -11620,20 +11620,20 @@
       pmL.job = true;
       try {
         const src = getActiveSourceDimensions(), el = src.el, N = 512;
-        const k = Math.min(1, 1024 / Math.max(src.w, src.h)), w = Math.round(src.w * k), h = Math.round(src.h * k);
+        const w = 512, h = 512; // LaMa 固定輸入尺寸
         const px = pmMaskPixels(N, 6), alpha = pmCanvas(N, N), id = new ImageData(N, N);
         for (let i = 0; i < N * N; i++) id.data[i * 4 + 3] = px[i * 4];
         alpha.getContext('2d').putImageData(id, 0, 0);
         const ic = pmCanvas(w, h).getContext('2d', { willReadFrequently: true });
         ic.drawImage(el, 0, 0, w, h); const rgb = ic.getImageData(0, 0, w, h).data;
         ic.clearRect(0, 0, w, h); ic.drawImage(alpha, 0, 0, w, h); const a = ic.getImageData(0, 0, w, h).data;
-        const image = new Uint8Array(3 * w * h), mask = new Uint8Array(w * h);
-        for (let i = 0; i < w * h; i++) { for (let c = 0; c < 3; c++) image[c * w * h + i] = rgb[i * 4 + c]; mask[i] = a[i * 4 + 3] > 16 ? 0 : 255; } // 0 = 要補
+        const image = new Float32Array(3 * w * h), mask = new Float32Array(w * h);
+        for (let i = 0; i < w * h; i++) { for (let c = 0; c < 3; c++) image[c * w * h + i] = rgb[i * 4 + c] / 255; mask[i] = a[i * 4 + 3] > 0 ? 1 : 0; } // 1 = 要補
         const wk = pmL.worker || (pmL.worker = new Worker(URL.createObjectURL(new Blob([`(${pmFillWorkerMain})()`], { type: 'text/javascript' }))));
         const out = await new Promise((ok, no) => {
           wk.onmessage = ({ data: d }) => d.msg ? showToast(d.msg, 60000) : d.error ? no(new Error(d.error)) : ok(d.out);
           wk.onerror = e => no(new Error(e.message));
-          wk.postMessage({ ort: AI_ORT, url: PM_FILL_URL, image, mask, w, h });
+          wk.postMessage({ ort: 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.30.0/dist/', url: PM_FILL_URL, image, mask, w, h });
         });
         if (!state.portrait.mode || getActiveSourceDimensions().el !== el) return;
         const res = new ImageData(w, h);
