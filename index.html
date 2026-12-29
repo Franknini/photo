@@ -4981,14 +4981,14 @@
         };
 
         if (pmActive()) {
-          pmRender((pp, sl, lw, lh) => {
+          pmRender((pp, sl, lw, lh, L, fillTex) => {
             const e2 = getProgramEntry(pp.engine);
             gl.useProgram(e2.program);
             if (e2.posLoc >= 0) { gl.enableVertexAttribArray(e2.posLoc); gl.vertexAttribPointer(e2.posLoc, 2, gl.FLOAT, false, 0, 0); }
             const U = e2.locs;
             gl.viewport(0, 0, lw, lh);
             gl.activeTexture(gl.TEXTURE0);
-            gl.bindTexture(gl.TEXTURE_2D, tex);
+            gl.bindTexture(gl.TEXTURE_2D, fillTex || tex);
             gl.uniform1i(U.u_tex, 0);
             if (glassTex && U.u_glassMap) { gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, glassTex); gl.uniform1i(U.u_glassMap, 1); gl.activeTexture(gl.TEXTURE0); }
             gl.uniform2f(U.u_texel, 1.0 / src.w, 1.0 / src.h);
@@ -4996,8 +4996,8 @@
             gl.uniform1f(U.u_time, t);
             gl.uniform1f(U.u_engine, pp.engine);
             gl.uniform1f(U.u_glassMode, pp.glassMode || 0.0);
-            gl.uniform1f(U.u_zoom, effZoom);
-            if (U.u_pan) gl.uniform2f(U.u_pan, effPanX, effPanY);
+            gl.uniform1f(U.u_zoom, effZoom * L[0]);
+            if (U.u_pan) gl.uniform2f(U.u_pan, (effPanX - L[1] * scaleX) / L[0], (effPanY - L[2] * scaleY) / L[0]);
             gl.uniform2f(U.u_srcAspectScale, scaleX, scaleY);
             gl.uniform1f(U.u_mirror, (state.mode === 'camera' && state.mirror && !window.__noMir) ? 1.0 : 0.0);
             gl.uniform1f(U.u_compare, 0.0);
@@ -5129,7 +5129,8 @@
         else if (Math.abs(_d) === 90) r = { width: r.height, height: r.width };
       }
       if (!r.width || !r.height) return;
-      if (pmLayerOn()) { pmMove(1, dxPx / r.width, -dyPx / r.height); return; }
+      if (pmLayerOn()) { pmL.busy = true; pmMove(1, dxPx / r.width / state.zoom, dyPx / r.height / state.zoom); return; }
+      pmL.busy = state.portrait.mode;
       const sx = state._lastScaleX || 1.0;
       const sy = state._lastScaleY || 1.0;
       const z = Math.max(state.zoom, 0.05);
@@ -11554,67 +11555,167 @@
     let pmGL = null, pmFlashAt = 0;
 
     // ---- 人像雙圖層：s=縮放，x/y=位移（畫面比例，y 向上） ----
-    const pmL = { bg:[1,0,0], person:[1,0,0], sig:null, pushed:false, warned:false, last:0, prog:null, rt:null };
+    const pmL = { bg:[1,0,0], person:[1,0,0], sig:null, busy:false, baked:null, hole:null, pushed:false, warned:false, last:0, prog:null, rt:null };
     const pmMoved = () => [pmL.bg, pmL.person].some(t => t[0] !== 1 || t[1] || t[2]);
-    const pmLayerOn = () => state.portrait.mode && !rf.mode && seg.person && pmGL && pmGL.cover && !state.isEditingCompletedStrip && (state.mode === 'image' || state.mode === 'review');
-    function pmResetLayers() { pmL.bg = [1,0,0]; pmL.person = [1,0,0]; pmL.sig = null; }
-    function pmAllSync() {
-      const P = state.portrait;
-      if (!P.all || state.isEditingCompletedStrip) return;
-      const cur = pmWorking();
-      if (P.allBase && JSON.stringify(cur) === P.allBase) return;
-      P.allBase = null;
-      P.slots.bg = cur; P.slots.person = JSON.parse(JSON.stringify(cur));
+    const pmLayerOn = () => state.portrait.mode && state.portrait.solo && !rf.mode && seg.person && pmGL && pmGL.cover && !state.isEditingCompletedStrip && (state.mode === 'image' || state.mode === 'review');
+    // ---- AI 補背景（MI-GAN，裝置端執行） ----
+    const PM_FILL_URL = 'https://huggingface.co/andraniksargsyan/migan/resolve/main/migan_pipeline_v2.onnx';
+    function pmFillWorkerMain() {
+      let session = null;
+      onmessage = async ({ data: d }) => {
+        try {
+          if (!session) {
+            importScripts(d.ort + 'ort.webgpu.min.js'); ort.env.wasm.wasmPaths = d.ort; ort.env.wasm.numThreads = 1;
+            let cache = null, res = null;
+            try { cache = await caches.open('portrait-ai-v1'); res = await cache.match(d.url); } catch (_) {}
+            if (!res) {
+              postMessage({ msg: '下載補圖模型中（約 28 MB）…' });
+              res = await fetch(d.url); if (!res.ok) throw new Error('下載失敗 ' + res.status);
+              if (cache) try { await cache.put(d.url, res.clone()); } catch (_) {}
+            }
+            session = await ort.InferenceSession.create(await res.arrayBuffer(), { executionProviders: ['wasm'] });
+          }
+          postMessage({ msg: 'AI 補背景中…' });
+          const feed = {};
+          feed[session.inputNames[0]] = new ort.Tensor('uint8', d.image, [1, 3, d.h, d.w]);
+          feed[session.inputNames[1]] = new ort.Tensor('uint8', d.mask, [1, 1, d.h, d.w]);
+          const out = (await session.run(feed))[session.outputNames[0]].data;
+          postMessage({ out });
+        } catch (e) { postMessage({ error: String(e && e.message || e) }); }
+      };
     }
+    function pmThumb(src) {
+      const c = pmL.thumb || (pmL.thumb = document.createElement('canvas')); c.width = c.height = 12;
+      const fw = state._lastScaleX, fh = state._lastScaleY, x = c.getContext('2d', { willReadFrequently: true });
+      x.drawImage(src.el, (1 - fw) / 2 * src.w, (1 - fh) / 2 * src.h, fw * src.w, fh * src.h, 0, 0, 12, 12);
+      return x.getImageData(0, 0, 12, 12).data;
+    }
+    const pmDiff = (a, b) => a.reduce((t, v, i) => t + Math.abs(v - b[i]), 0) / a.length > 14;
+    const pmCanvas = (w, h) => Object.assign(document.createElement('canvas'), { width: w, height: h });
+    function pmFillUpload(canvas, src) {
+      const F = { canvas, el: src.el, sc: [state._lastScaleX, state._lastScaleY], sig: pmThumb(src), tex: gl.createTexture() };
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, F.tex);
+      [[gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE], [gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR]].forEach(a => gl.texParameteri(gl.TEXTURE_2D, a[0], a[1]));
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+      if (pmL.fill) gl.deleteTexture(pmL.fill.tex);
+      pmL.fill = F; pmL.baked = null;
+    }
+    // 回傳背景層要用的貼圖；來源換成裁切後的畫布時，把補好的畫面搬過去
+    function pmFillTex() {
+      const F = pmL.fill; if (!F) return null;
+      const src = getActiveSourceDimensions();
+      if (src.el !== F.el) {
+        if (pmDiff(pmThumb(src), F.sig)) { pmResetLayers(); return null; }
+        const c = pmCanvas(src.w, src.h), x = c.getContext('2d'), W = F.canvas.width, H = F.canvas.height, sc = [state._lastScaleX, state._lastScaleY];
+        x.drawImage(src.el, 0, 0, src.w, src.h);
+        x.drawImage(F.canvas, (1 - F.sc[0]) / 2 * W, (1 - F.sc[1]) / 2 * H, F.sc[0] * W, F.sc[1] * H, (1 - sc[0]) / 2 * src.w, (1 - sc[1]) / 2 * src.h, sc[0] * src.w, sc[1] * src.h);
+        pmFillUpload(c, src);
+      }
+      return pmL.fill.tex;
+    }
+    async function pmInpaint() {
+      const P = state.portrait;
+      if (pmL.job || (pmL.fill && !pmL.stale) || !P.mode || state.isEditingCompletedStrip || (state.mode !== 'image' && state.mode !== 'review')) return;
+      if (!seg.person || !pmGL || !pmGL.cover) { showToast('無偵測到人像'); return; }
+      pmL.job = true;
+      try {
+        const src = getActiveSourceDimensions(), el = src.el, N = 512;
+        const k = Math.min(1, 1024 / Math.max(src.w, src.h)), w = Math.round(src.w * k), h = Math.round(src.h * k);
+        const px = pmMaskPixels(N, 6), alpha = pmCanvas(N, N), id = new ImageData(N, N);
+        for (let i = 0; i < N * N; i++) id.data[i * 4 + 3] = px[i * 4];
+        alpha.getContext('2d').putImageData(id, 0, 0);
+        const ic = pmCanvas(w, h).getContext('2d', { willReadFrequently: true });
+        ic.drawImage(el, 0, 0, w, h); const rgb = ic.getImageData(0, 0, w, h).data;
+        ic.clearRect(0, 0, w, h); ic.drawImage(alpha, 0, 0, w, h); const a = ic.getImageData(0, 0, w, h).data;
+        const image = new Uint8Array(3 * w * h), mask = new Uint8Array(w * h);
+        for (let i = 0; i < w * h; i++) { for (let c = 0; c < 3; c++) image[c * w * h + i] = rgb[i * 4 + c]; mask[i] = a[i * 4 + 3] > 16 ? 0 : 255; } // 0 = 要補
+        const wk = pmL.worker || (pmL.worker = new Worker(URL.createObjectURL(new Blob([`(${pmFillWorkerMain})()`], { type: 'text/javascript' }))));
+        const out = await new Promise((ok, no) => {
+          wk.onmessage = ({ data: d }) => d.msg ? showToast(d.msg, 60000) : d.error ? no(new Error(d.error)) : ok(d.out);
+          wk.onerror = e => no(new Error(e.message));
+          wk.postMessage({ ort: AI_ORT, url: PM_FILL_URL, image, mask, w, h });
+        });
+        if (!state.portrait.mode || getActiveSourceDimensions().el !== el) return;
+        const res = new ImageData(w, h);
+        for (let i = 0; i < w * h; i++) { for (let c = 0; c < 3; c++) res.data[i * 4 + c] = out[c * w * h + i]; res.data[i * 4 + 3] = 255; }
+        const patch = pmCanvas(w, h); patch.getContext('2d').putImageData(res, 0, 0);
+        const q = Math.min(1, 4096 / Math.max(src.w, src.h)), W = Math.round(src.w * q), H = Math.round(src.h * q);
+        const top = pmCanvas(W, H), tx = top.getContext('2d');
+        tx.drawImage(patch, 0, 0, W, H); tx.globalCompositeOperation = 'destination-in'; tx.drawImage(alpha, 0, 0, W, H);
+        const full = pmCanvas(W, H), fx = full.getContext('2d'); fx.drawImage(el, 0, 0, W, H); fx.drawImage(top, 0, 0);
+        pmFillUpload(full, src); pmL.stale = false;
+        showToast('背景補好了');
+      } catch (e) {
+        showToast('補圖失敗：' + e.message, 5000);
+        if (pmL.worker) { pmL.worker.terminate(); pmL.worker = null; }
+      } finally { pmL.job = false; }
+    }
+    function pmBlank() {
+      const t = gl.createTexture(); gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, t);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, 1, 1, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, new Uint8Array([0]));
+      return t;
+    }
+    function pmResetLayers() { pmL.bg = [1,0,0]; pmL.person = [1,0,0]; pmL.sig = null; if (pmL.fill) { gl.deleteTexture(pmL.fill.tex); pmL.fill = null; } pmL.stale = false; }
     // 目前可見的原圖縮圖；換照片或改裁切／檢視時，位置歸零
     function pmCheckSource() {
       if (!pmMoved()) { pmL.sig = null; return; }
+      if (pmL.busy || performance.now() - (pmL.checked || 0) < 600) return;
+      pmL.checked = performance.now();
       try {
-        const src = getActiveSourceDimensions(), c = document.createElement('canvas'); c.width = c.height = 12;
-        const z = Math.max(state._lastEffZoom, 0.05), fw = state._lastScaleX / z, fh = state._lastScaleY / z, x = c.getContext('2d', { willReadFrequently: true });
-        x.drawImage(src.el, (0.5 + state._lastEffPanX - fw / 2) * src.w, (0.5 + state._lastEffPanY - fh / 2) * src.h, fw * src.w, fh * src.h, 0, 0, 12, 12);
+        const src = getActiveSourceDimensions(), c = pmL.thumb || (pmL.thumb = document.createElement('canvas')); c.width = c.height = 12;
+        const fw = state._lastScaleX, fh = state._lastScaleY, x = c.getContext('2d', { willReadFrequently: true });
+        x.drawImage(src.el, (1 - fw) / 2 * src.w, (1 - fh) / 2 * src.h, fw * src.w, fh * src.h, 0, 0, 12, 12);
         const d = x.getImageData(0, 0, 12, 12).data;
         if (!pmL.sig) pmL.sig = d;
         else if (d.reduce((a, v, i) => a + Math.abs(v - pmL.sig[i]), 0) / d.length > 14) pmResetLayers();
       } catch (e) {}
     }
-    // 無殘影檢查：回傳露出的 hole 像素數與 hole 總數
-    function pmHoleCheck(bg, person) {
-      const G = pmGL, N = 128;
+    // 無殘影檢查：手勢開始時把遮罩讀回一次（128²，已外擴），之後只在 CPU 比對
+    function pmMaskPixels(N, rad) {
+      const G = pmGL;
       if (!pmL.prog) {
-        const vs = compileShader(gl.VERTEX_SHADER, vsSource), pr = gl.createProgram();
-        gl.attachShader(pr, vs);
+        const pr = gl.createProgram();
+        gl.attachShader(pr, compileShader(gl.VERTEX_SHADER, vsSource));
         gl.attachShader(pr, compileShader(gl.FRAGMENT_SHADER, `precision mediump float;
-          uniform sampler2D u_mask; uniform float u_zoom, u_mirror; uniform vec2 u_scale, u_pan, u_maskTexel; uniform vec3 u_bg, u_fg;
-          float dil(vec2 s){ if(s.x<0.0||s.x>1.0||s.y<0.0||s.y>1.0) return 0.0;
-            vec2 c=((vec2(s.x,1.0-s.y)-0.5)/max(u_zoom,0.05))*u_scale+0.5+u_pan; if(u_mirror>0.5)c.x=1.0-c.x;
-            float m=texture2D(u_mask,c).r;
-            for(int i=0;i<8;i++){ float a=float(i)*0.7854; m=max(m,texture2D(u_mask,c+vec2(cos(a),sin(a))*u_maskTexel*2.0).r); }
-            return step(0.5,m); }
-          void main(){ vec2 q=gl_FragCoord.xy/128.0;
-            float h=dil((q-0.5-u_bg.yz)/u_bg.x+0.5), p=dil((q-0.5-u_fg.yz)/u_fg.x+0.5);
-            gl_FragColor=vec4(h*(1.0-p),h,0.0,1.0); }`));
-        gl.bindAttribLocation(pr, 0, 'a_pos'); gl.linkProgram(pr);
-        pmL.prog = pr;
+          uniform sampler2D u_mask; uniform vec2 u_maskTexel; uniform float u_n, u_r;
+          void main(){ vec2 c=gl_FragCoord.xy/u_n; float m=texture2D(u_mask,c).r;
+            for(int i=0;i<8;i++){ float a=float(i)*0.7854; m=max(m,texture2D(u_mask,c+vec2(cos(a),sin(a))*u_maskTexel*u_r).r); }
+            gl_FragColor=vec4(step(0.5,m)); }`));
+        gl.bindAttribLocation(pr, 0, 'a_pos'); gl.linkProgram(pr); pmL.prog = pr;
         const t = gl.createTexture(); gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, t);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, N, N, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        pmL.rtTex = t;
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
         pmL.rt = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, pmL.rt);
         gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
       }
-      pmPass(pmL.prog, pmL.rt, N, N, [['u_mask', G.mask, 2]], G.cover);
-      gl.uniform3f(gl.getUniformLocation(pmL.prog, 'u_bg'), ...bg);
-      gl.uniform3f(gl.getUniformLocation(pmL.prog, 'u_fg'), ...person);
-      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, pmL.rtTex); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, N, N, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      pmPass(pmL.prog, pmL.rt, N, N, [['u_mask', G.mask, 2]], { u_maskTexel: G.cover.u_maskTexel, u_n: N, u_r: rad });
       const px = new Uint8Array(N * N * 4); gl.readPixels(0, 0, N, N, gl.RGBA, gl.UNSIGNED_BYTE, px);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null); program = null;
+      return px;
+    }
+    function pmReadMask() {
+      const N = 128, G = pmGL, px = pmMaskPixels(N, 2);
+      const pts = [];
+      for (let i = 0; i < N * N; i++) if (px[i * 4] > 127) pts.push((i % N + 0.5) / N, (Math.floor(i / N) + 0.5) / N);
+      pmL.hole = { px, pts, N, mir: G.cover.u_mirror > 0.5, sc: [...G.cover.u_scale] };
+    }
+    function pmHoleCheck(bg, fg) {
+      const { px, pts, N, mir, sc } = pmL.hole;
       let bad = 0, all = 0;
-      for (let i = 0; i < px.length; i += 4) { if (px[i] > 127) bad++; if (px[i + 1] > 127) all++; }
+      for (let i = 0; i < pts.length; i += 2) {
+        const hx = mir ? 1 - pts[i] : pts[i], cx = (hx - 0.5) * bg[0] + bg[1] * sc[0], cy = (pts[i + 1] - 0.5) * bg[0] + bg[2] * sc[1];
+        if (Math.abs(cx) > sc[0] / 2 || Math.abs(cy) > sc[1] / 2) continue; // 畫面外看不到
+        all++;
+        let u = (cx - fg[1] * sc[0]) / fg[0] + 0.5; const v = (cy - fg[2] * sc[1]) / fg[0] + 0.5;
+        if (mir) u = 1 - u;
+        if (u < 0 || u >= 1 || v < 0 || v >= 1 || px[(Math.floor(v * N) * N + Math.floor(u * N)) * 4] < 128) bad++;
+      }
       return { bad, all };
     }
     // k=縮放倍率，dx/dy=畫面比例位移
     function pmMove(k, dx, dy) {
-      const P = state.portrait, names = P.all ? ['bg', 'person'] : [P.target], next = { bg: pmL.bg, person: pmL.person };
+      const names = [state.portrait.target], next = { bg: pmL.bg, person: pmL.person };
       const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
       names.forEach(n => {
         const [s, x, y] = pmL[n], isBg = n === 'bg', ns = clamp(s * k, isBg ? 1 : 0.3, 4), r = ns / s;
@@ -11622,8 +11723,9 @@
         next[n] = [ns, clamp(x * r + dx, -lim, lim), clamp(y * r + dy, -lim, lim)];
       });
       if (names.every(n => next[n].every((v, i) => v === pmL[n][i]))) return;
-      const identity = [next.bg, next.person].every(t => t[0] === 1 && !t[1] && !t[2]);
+      const identity = pmL.fill || [next.bg, next.person].every(t => t[0] === 1 && !t[1] && !t[2]); // 背景補好後不限制
       if (!identity) {
+        if (!pmL.pushed || !pmL.hole) pmReadMask();
         const c = pmHoleCheck(next.bg, next.person);
         if (c.bad > c.all * 0.002 + 2 && c.bad > pmHoleCheck(pmL.bg, pmL.person).bad) {
           if (!pmL.warned && typeof showToast === 'function') showToast('會露出未知背景，暫無此功能');
@@ -11635,15 +11737,15 @@
     }
     function pmZoom(z) { // 回傳 true 表示手勢已用在圖層上
       if (!pmLayerOn()) return false;
-      pmMove(z / (pmL.last || state.zoom), 0, 0); pmL.last = z; return true;
+      pmL.busy = true; pmMove(z / (pmL.last || state.zoom), 0, 0); pmL.last = z; return true;
     }
-    ['touchend', 'touchcancel', 'pointerup', 'pointercancel'].forEach(t => window.addEventListener(t, () => { pmL.pushed = pmL.warned = false; pmL.last = 0; }, true));
+    ['touchend', 'touchcancel', 'pointerup', 'pointercancel'].forEach(t => window.addEventListener(t, () => { pmL.pushed = pmL.warned = pmL.busy = false; pmL.last = 0; }, true));
 
     
 
     function pmSave() {
       const P = state.portrait;
-      if (P.mode) { P.slots[P.target] = pmWorking(); pmAllSync(); }
+      if (P.mode) { P.slots[P.target] = pmWorking(); }
       savedStore.portrait = { slots: P.slots, blur: P.blur };
       persistSavedStore();
     }
@@ -11664,7 +11766,7 @@
       const P = state.portrait;
       if (P.mode === on) return;
       pushUndoSnapshot();
-      pmAllSync(); P.all = false; pmResetLayers();
+      P.solo = false; pmResetLayers();
       if (on) {
         // 人像是套在目前畫面上的工具：兩側沿用現在的濾鏡。
         // 如果關閉後沒換過濾鏡，就還原兩側上次的設定。
@@ -11698,11 +11800,7 @@
     }
     function pmSetTarget(t) {
       const P = state.portrait;
-      if (t === 'all') {
-        if (!P.all) { P.all = true; P.allBase = JSON.stringify(pmWorking()); }
-        pmFlashAt = performance.now(); pmSyncUI(); return;
-      }
-      pmAllSync(); P.all = false;
+      
       if (state.isEditingCompletedStrip && state.stripEdit) {
         P.target = t;
         pmStripFlashEnd();
@@ -11737,8 +11835,8 @@
       });
       $('portraitTargetBar').classList.toggle('hidden', !P.mode);
       $('portraitBlurRow').classList.toggle('hidden', !P.mode);
-      document.querySelectorAll('[data-ptarget]').forEach(b => b.classList.toggle('pm-on', b.dataset.ptarget === (P.all && !state.isEditingCompletedStrip ? 'all' : P.target)));
-      document.querySelector('[data-ptarget="all"]').classList.toggle('hidden', !!state.isEditingCompletedStrip);
+      document.querySelectorAll('[data-ptarget]').forEach(b => b.classList.toggle('pm-on', b.dataset.ptarget === P.target));
+      document.querySelectorAll('[data-ptarget]').forEach(b => { const solo = P.solo && b.dataset.ptarget === P.target; b.style.outline = solo ? '2px dashed #fbbf24' : ''; b.style.outlineOffset = '-2px'; b.textContent = (b.dataset.ptarget === 'bg' ? '背景' : '人像') + (solo ? ' ✥單獨' : ''); });
       const rec = pmFocusRec(), v = rec && rec.blur != null ? rec.blur : P.blur;
       $('sliderPortraitBlur').value = v;
       $('valPortraitBlur').textContent = v + '%';
@@ -11764,8 +11862,9 @@
       fw.after(w);
       const bar = document.createElement('div');
       bar.id = 'portraitTargetBar';
-      bar.className = 'hidden flex items-center gap-1.5';
-      bar.innerHTML = `<button type="button" data-ptarget="bg">背景</button><button type="button" data-ptarget="all">全部</button><button type="button" data-ptarget="person">人像</button><button type="button" id="pmResetBtn" style="font-size:11px;color:#a8a29e;padding:3px 6px">重設位置</button>
+      bar.className = 'hidden flex flex-nowrap items-center gap-1.5 overflow-x-auto whitespace-nowrap [&>*]:shrink-0';
+      bar.style.cssText = 'user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;scrollbar-width:none';
+      bar.innerHTML = `<button type="button" data-ptarget="bg">背景</button><button type="button" data-ptarget="person">人像</button><button type="button" id="pmResetBtn" style="font-size:11px;color:#a8a29e;padding:3px 6px">重設位置</button>
         <span id="portraitStatus" class="ml-auto text-[10px] px-2 py-0.5 rounded-full bg-stone-800 text-amber-200">尚未載入</span>`;
       $('categoryBar').before(bar);
       const row = document.createElement('div');
@@ -11777,8 +11876,16 @@
       $('portraitToggleBtn').addEventListener('click', e => { e.stopPropagation(); $('portraitMenu').classList.toggle('hidden'); });
       document.addEventListener('click', () => $('portraitMenu').classList.add('hidden'));
       w.querySelectorAll('[data-pmode]').forEach(b => b.addEventListener('click', () => pmSetMode(b.dataset.pmode === 'on')));
-      bar.querySelectorAll('[data-ptarget]').forEach(b => b.addEventListener('click', () => pmSetTarget(b.dataset.ptarget)));
-      $('pmResetBtn').addEventListener('click', () => { if (!pmMoved()) return; pushUndoSnapshot(); (state.portrait.all ? ['bg', 'person'] : [state.portrait.target]).forEach(n => pmL[n] = [1,0,0]); });
+      bar.querySelectorAll('[data-ptarget]').forEach(b => {
+        let timer = 0, held = false, x0 = 0;
+        const stop = () => clearTimeout(timer);
+        b.addEventListener('pointerdown', e => { held = false; x0 = e.clientX; timer = setTimeout(() => { held = true; pmSetTarget(b.dataset.ptarget); P.solo = true; pmSyncUI(); pmInpaint(); if (navigator.vibrate) navigator.vibrate(20); }, 500); });
+        b.addEventListener('pointermove', e => { if (Math.abs(e.clientX - x0) > 8) stop(); });
+        ['pointerup', 'pointerleave', 'pointercancel'].forEach(t => b.addEventListener(t, stop));
+        b.addEventListener('contextmenu', e => e.preventDefault());
+        b.addEventListener('click', () => { if (held) return; P.solo = false; pmSetTarget(b.dataset.ptarget); });
+      });
+      $('pmResetBtn').addEventListener('click', () => { if (!pmMoved()) return; pushUndoSnapshot(); (state.portrait.solo ? [state.portrait.target] : ['bg', 'person']).forEach(n => pmL[n] = [1,0,0]); });
       $('portraitStatus').addEventListener('click', () => { if (seg.failed) segLoad(); });
       $('sliderPortraitBlur').addEventListener('pointerdown', () => pushUndoSnapshot());
       $('sliderPortraitBlur').addEventListener('input', e => {
@@ -11828,13 +11935,15 @@
         void main(){ vec2 uv=gl_FragCoord.xy/u_size; vec4 s=texture2D(u_a,uv);
           for(int i=0;i<8;i++){ float a=float(i)*0.7854; vec2 d=vec2(cos(a),sin(a))*u_r; s+=texture2D(u_a,uv+d)+texture2D(u_a,uv+d*0.5); }
           gl_FragColor=vec4(s.rgb/17.0,1.0); }`);
-      const comp = make(cover + `uniform sampler2D u_a, u_b, u_c; uniform vec2 u_size; uniform float u_mix, u_flash, u_side, u_edge; uniform vec2 u_line; uniform vec3 u_bg, u_fg;
-        float mk(vec2 s, vec2 o){ if(s.x<0.0||s.x>1.0||s.y<0.0||s.y>1.0) return 0.0; return texture2D(u_mask,coverUV(vec2(s.x,1.0-s.y))+o*u_maskTexel).r; }
-        void main(){ vec2 uv=gl_FragCoord.xy/u_size; vec2 pv=(uv-0.5-u_fg.yz)/u_fg.x+0.5, bv=(uv-0.5-u_bg.yz)/u_bg.x+0.5; float m=mk(pv,vec2(0.0));
+      const comp = make(cover + `uniform sampler2D u_a, u_b, u_c; uniform vec2 u_size; uniform float u_mix, u_flash, u_side, u_edge; uniform vec2 u_line; uniform vec3 u_bg, u_fg, u_bg0, u_fg0; uniform float u_z0; uniform vec2 u_pan0;
+        vec2 lay(vec2 v, vec3 L){ vec2 q=((v-0.5)/max(u_zoom,0.05))*u_scale+0.5+u_pan; return (q-0.5-L.yz*u_scale)/L.x+0.5; }
+        vec2 tex(vec2 v, vec3 L, vec3 B){ vec2 q=(lay(v,L)-0.5)*B.x+B.yz*u_scale+0.5; vec2 w=(q-0.5-u_pan0)*u_z0/u_scale+0.5; return vec2(w.x,1.0-w.y); }
+        float mk(vec2 v, vec3 L){ vec2 q=lay(v,L); if(q.x<0.0||q.x>1.0||q.y<0.0||q.y>1.0) return 0.0; if(u_mirror>0.5)q.x=1.0-q.x; return texture2D(u_mask,q).r; }
+        void main(){ vec2 uv=gl_FragCoord.xy/u_size; vec2 pv=tex(v_uv,u_fg,u_fg0), bv=tex(v_uv,u_bg,u_bg0); float m=mk(v_uv,u_fg);
           vec3 bg=texture2D(u_b,bv).rgb; vec4 c=texture2D(u_c,bv);
           bg=mix(bg,c.rgb,u_mix);
           vec3 o=mix(bg,texture2D(u_a,pv).rgb,m);
-          float e=u_side>1.5 ? 1.0 : u_side>0.5 ? m : 1.0-m; // 整個人像或整個背景
+          float e=u_side>0.5 ? m : 1.0-m; // 整個人像或整個背景
           o=mix(o,vec3(1.0),e*u_flash);
           float a=mask(vec2(u_line.x,0.0)), b=mask(vec2(-u_line.x,0.0)), c2=mask(vec2(0.0,u_line.y)), d=mask(vec2(0.0,-u_line.y));
           float line=step(0.5,max(max(a,b),max(c2,d)))*(1.0-step(0.5,min(min(a,b),min(c2,d))));
@@ -11895,14 +12004,16 @@
         const loc = gl.getUniformLocation(prog, k), v = uni[k];
         if (Array.isArray(v)) gl.uniform2f(loc, v[0], v[1]); else gl.uniform1f(loc, v);
       }
-      if (pmGL && prog === pmGL.comp) { gl.uniform3f(gl.getUniformLocation(prog, 'u_bg'), ...(rf.mode || state.isEditingCompletedStrip ? [1,0,0] : pmL.bg)); gl.uniform3f(gl.getUniformLocation(prog, 'u_fg'), ...(rf.mode || state.isEditingCompletedStrip ? [1,0,0] : pmL.person)); }
+      if (pmGL && prog === pmGL.comp) { const id = [1, 0, 0], off = rf.mode || state.isEditingCompletedStrip, k = pmL.baked || { bg: id, person: id, z: 1, pan: [0, 0] }, u = n => gl.getUniformLocation(prog, n);
+        [['u_bg', pmL.bg], ['u_fg', pmL.person], ['u_bg0', k.bg], ['u_fg0', k.person]].forEach(([n, v]) => gl.uniform3f(u(n), ...(off ? id : v)));
+        gl.uniform1f(u('u_z0'), k.z); gl.uniform2f(u('u_pan0'), ...k.pan); }
       gl.drawArrays(gl.TRIANGLES, 0, 6);
       gl.activeTexture(gl.TEXTURE0);
     }
     function pmComposite(S, out, w, h, maskTex, cover, blur, flash, side) {
       const G = pmGL, qw = Math.max(1, w >> 2), qh = Math.max(1, h >> 2);
       if (blur > 0) {
-        pmPass(G.cut, S.E.f, qw, qh, [['u_a', S.B.t, 0], ['u_mask', maskTex, 2]], Object.assign({ u_size: [qw, qh] }, cover));
+        pmPass(G.cut, S.E.f, qw, qh, [['u_a', S.B.t, 0], ['u_mask', pmL.fill && !rf.mode ? (pmL.blank || (pmL.blank = pmBlank())) : maskTex, 2]], Object.assign({ u_size: [qw, qh] }, cover, { u_zoom: pmL.baked.z * pmL.baked.bg[0], u_pan: [0, 1].map(i => (pmL.baked.pan[i] - pmL.baked.bg[i + 1] * cover.u_scale[i]) / pmL.baked.bg[0]) }));
         let from = S.E, to = S.F;
         for (const step of [0.012, 0.025, 0.05, 0.1, 0.2, 0.4]) {
           const d = step * Math.min(qw, qh);
@@ -11930,8 +12041,11 @@
       const live = state.preset, liveBrush = state.brush, main = { tex: glassTex, size: lastGlassSize, seed: lastGlassSeed }, liveSeed = glassSeed;
       const specs = { person: P.slots.person, bg: P.slots.bg };
       specs[P.target] = pmWorking();
-      pmAllSync(); if (P.all) specs.bg = specs.person = pmWorking();
-      [['person', G.A], ['bg', G.B]].forEach(([name, o]) => {
+      const reuse = pmL.busy && pmL.baked && pmL.baked.w === lw && pmL.baked.h === lh;
+      const id = [1, 0, 0], Lb = rf.mode ? id : [...pmL.bg], Lf = rf.mode ? id : [...pmL.person];
+      const bgTex = rf.mode ? null : pmFillTex();
+      if (rf.mode && pmL.fill) pmL.stale = true; else if (pmL.stale && !rf.mode) pmInpaint(); // 改過選取範圍就重補
+      if (!reuse) [['person', G.A], ['bg', G.B]].forEach(([name, o]) => {
         const sp = specs[name], p = pmPreset(sp.presetId);
         state.preset = p;
         glassTex = main.tex;
@@ -11946,7 +12060,7 @@
           glassSeed = liveSeed;
         }
         gl.bindFramebuffer(gl.FRAMEBUFFER, o.f);
-        draw(p, Object.assign({}, getCurrentSliderValues(), sp.sliders), lw, lh);
+        draw(p, Object.assign({}, getCurrentSliderValues(), sp.sliders), lw, lh, name === 'bg' ? Lb : Lf, name === 'bg' ? bgTex : null);
       });
       glassTex = main.tex; lastGlassSize = main.size; lastGlassSeed = main.seed;
       state.preset = live;
@@ -11955,7 +12069,8 @@
       G.cover = cover;
       const flash = Math.max(0, 1 - (performance.now() - pmFlashAt) / 1000) * 0.6;
       pmCheckSource();
-      pmComposite(G, null, w, h, G.mask, cover, blur, flash, P.all ? 2 : P.target === 'person' ? 1 : 0);
+      if (!reuse) pmL.baked = { w: lw, h: lh, bg: Lb, person: Lf, z: cover.u_zoom, pan: cover.u_pan };
+      pmComposite(G, null, w, h, G.mask, cover, blur, flash, P.target === 'person' ? 1 : 0);
       program = null; // 下一次單次繪製要重新 useProgram
     }
 
