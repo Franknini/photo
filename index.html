@@ -5131,7 +5131,7 @@
         else if (Math.abs(_d) === 90) r = { width: r.height, height: r.width };
       }
       if (!r.width || !r.height) return;
-      if (pmLayerOn()) { pmL.busy = true; pmMove(1, dxPx / r.width / state.zoom, dyPx / r.height / state.zoom); return; }
+      if (pmLayerOn()) { if (state.mode === 'camera') return; pmL.busy = true; pmMove(1, dxPx / r.width / state.zoom, dyPx / r.height / state.zoom); return; }
       pmL.busy = state.portrait.mode;
       const sx = state._lastScaleX || 1.0;
       const sy = state._lastScaleY || 1.0;
@@ -11563,7 +11563,8 @@
     // ---- 人像雙圖層：s=縮放，x/y=位移（畫面比例，y 向上） ----
     const pmL = { bg:[1,0,0], person:[1,0,0], sig:null, busy:false, baked:null, hole:null, pushed:false, warned:false, last:0, prog:null, rt:null };
     const pmMoved = () => Boolean(pmL.people) || [pmL.bg, pmL.person].some(t => t[0] !== 1 || t[1] || t[2]);
-    const pmLayerOn = () => state.portrait.mode && state.portrait.solo && !rf.mode && seg.person && pmGL && pmGL.cover && !state.isEditingCompletedStrip && (state.mode === 'image' || state.mode === 'review');
+    const pmLockCam = () => Boolean(pmL.lock) && state.mode === 'camera';
+    const pmLayerOn = () => state.portrait.mode && state.portrait.solo && !rf.mode && (seg.person || pmLockCam()) && pmGL && pmGL.cover && !state.isEditingCompletedStrip && (state.mode === 'image' || state.mode === 'review' || pmLockCam());
     // ---- AI 補背景（LaMa 壓縮版，裝置端執行） ----
     const PM_FILL_URL = 'https://huggingface.co/othytenk/lama-int4-int8/resolve/main/lama_int4_int8_r4.onnx';
     function pmFillWorkerMain() {
@@ -11752,14 +11753,14 @@
       const P = state.portrait;
       if (!pmPassImport && P.mode && state.mode === 'camera') {
         e.preventDefault();
-        const items = [{ text: '背景', run: pmBgPicker }];
+        const items = [{ text: '鎖定背景', run: pmBgPicker }];
         if (pmL.lock) items.push({ text: '人像', run: () => { const i = document.createElement('input'); i.type = 'file'; i.accept = 'image/*'; i.onchange = () => pmLockShoot(i.files[0]); i.click(); } });
-        items.push({ text: '背景+人像', run: () => { pmL.lock = null; pmResetLayers(); pmLockPill(); pmPassImport = true; e.target.click(); } });
+        items.push({ text: '匯入照片編輯', run: () => { pmL.lock = null; pmResetLayers(); pmLockPill(); pmPassImport = true; e.target.click(); } });
         pmSheet('匯入圖片', items); return;
       }
       if (pmPassImport || !P.mode || !seg.person || state.isEditingCompletedStrip || (state.mode !== 'image' && state.mode !== 'review')) { pmPassImport = false; return; }
       e.preventDefault();
-      pmSheet('匯入圖片', [{ text: '背景', run: pmBgPicker }, { text: '人像', run: () => { const i = document.createElement('input'); i.type = 'file'; i.accept = 'image/*'; i.onchange = () => pmAddPerson(i.files[0]); i.click(); } }, { text: '背景+人像', run: () => { pmPassImport = true; e.target.click(); } }]);
+      pmSheet('匯入圖片', [{ text: '更改背景', run: pmBgPicker }, { text: '加入人像', run: () => { const i = document.createElement('input'); i.type = 'file'; i.accept = 'image/*'; i.onchange = () => pmAddPerson(i.files[0]); i.click(); } }, { text: '全部替換', run: () => { pmPassImport = true; e.target.click(); } }]);
     });
     // ---- 多人像 ----
     // 每位：{ img(匯入的整張畫布，原照片則為 null), mask(畫布), L, spec(單獨濾鏡), el, sc }
@@ -11873,12 +11874,22 @@
         bar.style.cssText = 'position:absolute;left:50%;bottom:56px;transform:translateX(-50%);z-index:30;display:flex;gap:8px;white-space:nowrap';
         [['刪除', () => { pushUndoSnapshot(); const o = pmL.sel; if (!o.img) (pmL.gone = pmL.gone || []).push(o); pmSelect(null); pmL.people = pmL.people.filter(x => x !== o); if (!pmL.fill) pmInpaint(); }],
          ['移到前面', () => { pushUndoSnapshot(); pmL.people = pmL.people.filter(x => x !== pmL.sel).concat(pmL.sel); }]].forEach(([t, run]) => {
-          const b = document.createElement('button'); b.type = 'button'; b.textContent = t; b.onclick = run;
+          const b = document.createElement('button'); b.type = 'button'; b.textContent = t; b.onclick = () => { if (performance.now() - pmL.barAt > 350) run(); };
           b.style.cssText = 'padding:7px 16px;border-radius:999px;background:#1c1917;border:1px solid #fbbf24;color:#fef3c7;font-size:13px'; bar.appendChild(b);
         });
         document.getElementById('stageWrapper').appendChild(bar);
       }
-      bar.style.display = pmL.sel ? 'flex' : 'none';
+      let more = pmL.more;
+      if (!more) {
+        more = pmL.more = document.createElement('button'); more.type = 'button'; more.textContent = '⋯'; more.setAttribute('aria-label', '人像操作');
+        more.style.cssText = 'position:absolute;left:72px;bottom:12px;z-index:30;width:36px;height:36px;border-radius:50%;background:#1c1917;border:1px solid #fbbf24;color:#fef3c7;font-size:18px';
+        more.onclick = () => { if (performance.now() - pmL.barAt < 350) return; pmL.open = !pmL.open; pmL.barAt = 0; bar.style.display = pmL.open ? 'flex' : 'none'; };
+        document.getElementById('stageWrapper').appendChild(more);
+      }
+      const useful = Boolean(pmL.sel && pmL.people && pmL.people.length > 1);
+      if (!useful) pmL.open = false;
+      pmL.barAt = performance.now();
+      more.style.display = useful ? '' : 'none'; bar.style.display = useful && pmL.open ? 'flex' : 'none';
     }
     // 拍完先修選取範圍，按確定才加入；mask 直接被修改
     function pmReview(photo, mask) {
@@ -11889,8 +11900,11 @@
         const view = pmCanvas(photo.width, photo.height), x = view.getContext('2d'), dim = pmCanvas(mask.width, mask.height), dx = dim.getContext('2d'), mx = mask.getContext('2d', { willReadFrequently: true });
         view.style.cssText = 'max-width:100%;max-height:68vh;touch-action:none';
         const draw = () => { // 沒選到的地方蓋暗
-          const d = mx.getImageData(0, 0, mask.width, mask.height);
-          for (let i = 0; i < d.data.length; i += 4) { d.data[i + 3] = (255 - d.data[i]) * 0.72; d.data[i] = d.data[i + 1] = d.data[i + 2] = 0; }
+          const d = mx.getImageData(0, 0, mask.width, mask.height), src = d.data.slice(), W = mask.width * 4, t = Math.max(2, Math.round(mask.width / 260)) , n = src.length;
+          for (let i = 0; i < n; i += 4) {
+            const on = src[i] > 127, edge = on && [i - 4 * t, i + 4 * t, i - W * t, i + W * t].some(j => j >= 0 && j < n && src[j] <= 127);
+            d.data[i] = edge ? 255 : 0; d.data[i + 1] = edge ? 222 : 0; d.data[i + 2] = edge ? 51 : 0; d.data[i + 3] = edge ? 255 : (255 - src[i]) * 0.72;
+          }
           dx.putImageData(d, 0, 0); x.drawImage(photo, 0, 0); x.drawImage(dim, 0, 0, view.width, view.height);
         };
         const size = Object.assign(document.createElement('input'), { type: 'range', min: 1, max: 10, value: 4 });
@@ -12127,7 +12141,15 @@
     window.addEventListener('pointerdown', e => { if (e.isPrimary) { pmL.dragged = false; pmL.down = [e.clientX, e.clientY]; } else pmL.dragged = true; }, true);
     window.addEventListener('pointermove', e => { if (e.isPrimary && pmL.down && Math.hypot(e.clientX - pmL.down[0], e.clientY - pmL.down[1]) > 8) pmL.dragged = true; }, true);
     // ---- 相機：鎖定背景 ----
+    function pmRatioLabel() {
+      const el = document.getElementById('ratioLabel'), A = pmL.lock && state.mode === 'camera' && state.frameMode === 'none' && pmL.lock.paint.aspect;
+      if (!A) { if (pmL.ratioOld != null) { el.textContent = pmL.ratioOld; pmL.ratioOld = null; } return; }
+      let best = [1, 1], err = Infinity;
+      for (let d = 1; d <= 20; d++) { const n = Math.max(1, Math.round(A * d)), e = Math.abs(n / d - A); if (e < err - 0.004) { best = [n, d]; err = e; } }
+      const text = best.join(':'); if (el.textContent !== text) { if (pmL.ratioOld == null) pmL.ratioOld = el.textContent; el.textContent = text; }
+    }
     function pmLockPill() {
+      pmRatioLabel();
       let b = pmL.pill;
       if (!b) {
         b = pmL.pill = document.createElement('button'); b.type = 'button'; b.textContent = '背景已鎖定（點此解除）';
@@ -12151,7 +12173,7 @@
       const c = pmCanvas(src.w, src.h), x = c.getContext('2d'), w = src.w * sc[0], h = src.h * sc[1];
       if (mir) { x.translate(src.w, 0); x.scale(-1, 1); }
       const side = Math.abs(rot) === 90, W = side ? h : w, H = side ? w : h;
-      x.translate(src.w / 2, src.h / 2); x.rotate(-rot * Math.PI / 180); pmL.lock.paint(x, -W / 2, -H / 2, W, H);
+      x.translate(src.w / 2, src.h / 2); x.rotate(rot * Math.PI / 180); pmL.lock.paint(x, -W / 2, -H / 2, W, H);
       pmFillUpload(c, src, true); pmL.fill.lock = true; pmL.lock.key = key;
     }
     function pmFrameRect(src) { const w = Math.round(src.w * state._lastScaleX), h = Math.round(src.h * state._lastScaleY); return [(src.w - w) / 2, (src.h - h) / 2, w, h]; }
@@ -12193,7 +12215,7 @@
         const src = getActiveSourceDimensions(), [fx, fy, w, h] = pmFrameRect(src), paint = pmL.lock.paint;
         const shot = pmCanvas(w, h), sx = shot.getContext('2d'), bg = pmCanvas(w, h);
         const r0 = !file && state.devRot || 0, side0 = Math.abs(r0) === 90, bx = bg.getContext('2d');
-        bx.translate(w / 2, h / 2); bx.rotate(-r0 * Math.PI / 180); paint(bx, -(side0 ? h : w) / 2, -(side0 ? w : h) / 2, side0 ? h : w, side0 ? w : h); bx.setTransform(1, 0, 0, 1, 0, 0);
+        bx.translate(w / 2, h / 2); bx.rotate(r0 * Math.PI / 180); paint(bx, -(side0 ? h : w) / 2, -(side0 ? w : h) / 2, side0 ? h : w, side0 ? w : h); bx.setTransform(1, 0, 0, 1, 0, 0);
         let photo, box = [0, 0, w, h];
         if (file) {
           photo = await createImageBitmap(file);
@@ -12204,7 +12226,7 @@
         }
         if (photo) sx.drawImage(photo, ...box);
         const rot = !file && state.devRot || 0;
-        if (rot) { [shot, bg].forEach(c => { const t = pmCanvas(c.width, c.height); t.getContext('2d').drawImage(c, 0, 0); const side = Math.abs(rot) === 90; c.width = side ? t.height : t.width; c.height = side ? t.width : t.height; const x = c.getContext('2d'); x.translate(c.width / 2, c.height / 2); x.rotate(rot * Math.PI / 180); x.drawImage(t, -t.width / 2, -t.height / 2); }); box = [0, 0, shot.width, shot.height]; }
+        if (rot) { [shot, bg].forEach(c => { const t = pmCanvas(c.width, c.height); t.getContext('2d').drawImage(c, 0, 0); const side = Math.abs(rot) === 90; c.width = side ? t.height : t.width; c.height = side ? t.width : t.height; const x = c.getContext('2d'); x.translate(c.width / 2, c.height / 2); x.rotate(-rot * Math.PI / 180); x.drawImage(t, -t.width / 2, -t.height / 2); }); box = [0, 0, shot.width, shot.height]; }
         const a = pmCanvas(box[2], box[3]); a.getContext('2d').drawImage(photo || shot, 0, 0, a.width, a.height);
         showToast('分割人像中…', 6000);
         const r = await pmSegCanvas(a);
@@ -12218,10 +12240,19 @@
       if (!pmL.lock || state.mode !== 'camera' || state.captureMode !== 'edit' || state.frameMode !== 'none') return;
       e.stopImmediatePropagation(); e.preventDefault(); pmLockShoot();
     }, true), 0);
+    // 相機模式的單指拖移（雙指沿用縮放手勢）
+    window.addEventListener('pointermove', e => {
+      if (e.target !== glCanvas || !pmLockCam() || !pmLayerOn() || !e.isPrimary || !e.buttons) { pmL.last2 = null; return; }
+      const r = glCanvas.getBoundingClientRect(), q = pmL.last2;
+      pmL.last2 = [e.clientX, e.clientY];
+      if (q) pmMove(1, (e.clientX - q[0]) / r.width, (e.clientY - q[1]) / r.height);
+    }, true);
+    window.addEventListener('pointerup', () => { pmL.last2 = null; }, true);
+    document.head.insertAdjacentHTML('beforeend', '<style>#cropFrame{border-color:transparent!important;box-shadow:none!important}</style>');
     function pmResetLayers() { pmL.bg = [1,0,0]; pmL.person = [1,0,0]; pmL.sig = null; if (pmL.fill) { gl.deleteTexture(pmL.fill.tex); pmL.fill = null; } pmL.stale = false; pmL.people = null; pmL.gone = null; pmL.paint = 0; pmL.resplit = false; if (pmL.sel) pmSelect(null); }
     // 目前可見的原圖縮圖；換照片或改裁切／檢視時，位置歸零
     function pmCheckSource() {
-      if (!pmMoved()) { pmL.sig = null; return; }
+      if (!pmMoved() || state.mode === 'camera') { pmL.sig = null; return; }
       if (pmL.busy || performance.now() - (pmL.checked || 0) < 600) return;
       pmL.checked = performance.now();
       try {
@@ -12515,8 +12546,9 @@
         vec2 tex(vec2 v, vec3 L, vec3 B){ vec2 q=(lay(v,L)-0.5)*B.x+B.yz*u_scale+0.5; vec2 w=(q-0.5-u_pan0)*u_z0/u_scale+0.5; return vec2(w.x,1.0-w.y); }
         float out01(vec2 t){ return (t.x<0.0||t.x>1.0||t.y<0.0||t.y>1.0) ? 1.0 : 0.0; }
         vec3 raw(sampler2D t, vec2 v, vec3 L){ vec2 q=lay(v,L); if(u_mirror>0.5)q.x=1.0-q.x; return texture2D(t,q).rgb; }
+        float mc(vec2 v, vec3 L){ vec2 q=clamp(lay(v,L),0.001,0.999); if(u_mirror>0.5)q.x=1.0-q.x; return texture2D(u_mask,q).r; }
         float mk(vec2 v, vec3 L){ vec2 q=lay(v,L); if(q.x<0.0||q.x>1.0||q.y<0.0||q.y>1.0) return 0.0; if(u_mirror>0.5)q.x=1.0-q.x; return texture2D(u_mask,q).r; }
-        void main(){ vec2 uv=gl_FragCoord.xy/u_size; vec2 pv=tex(v_uv,u_fg,u_fg0), bv=tex(v_uv,u_bg,u_bg0); float m=mk(v_uv,u_fg); if(u_tight>0.5){ vec2 k=u_maskTexel*1.2/max(u_fg.x,0.2); m=min(m,min(min(mk(v_uv+vec2(k.x,0.0),u_fg),mk(v_uv-vec2(k.x,0.0),u_fg)),min(mk(v_uv+vec2(0.0,k.y),u_fg),mk(v_uv-vec2(0.0,k.y),u_fg)))); m=smoothstep(0.4,0.8,m); } float oa=out01(pv), ob=out01(bv);
+        void main(){ vec2 uv=gl_FragCoord.xy/u_size; vec2 pv=tex(v_uv,u_fg,u_fg0), bv=tex(v_uv,u_bg,u_bg0); float m=mk(v_uv,u_fg); if(u_tight>0.5){ vec2 k=u_maskTexel*1.2/max(u_fg.x,0.2); m=min(m,min(min(mc(v_uv+vec2(k.x,0.0),u_fg),mc(v_uv-vec2(k.x,0.0),u_fg)),min(mc(v_uv+vec2(0.0,k.y),u_fg),mc(v_uv-vec2(0.0,k.y),u_fg)))); m=smoothstep(0.4,0.8,m); } float oa=out01(pv), ob=out01(bv);
           vec3 bg=texture2D(u_b,bv).rgb; vec4 c=texture2D(u_c,bv); if(ob>0.5){ bg=raw(u_rawB,v_uv,u_bg); c=vec4(bg,c.a); }
           bg=mix(bg,c.rgb,u_mix);
           vec3 o=mix(bg,mix(texture2D(u_a,pv).rgb,raw(u_rawA,v_uv,u_fg),oa),m);
