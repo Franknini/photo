@@ -4990,7 +4990,7 @@
             const U = e2.locs;
             gl.viewport(0, 0, lw, lh);
             gl.activeTexture(gl.TEXTURE0);
-            gl.bindTexture(gl.TEXTURE_2D, fillTex || tex); pmL.srcTex = tex;
+            gl.bindTexture(gl.TEXTURE_2D, fillTex || tex); pmL.srcTex = tex; if (pmL.noMir && U.u_mirror) gl.uniform1f(U.u_mirror, 0);
             gl.uniform1i(U.u_tex, 0);
             if (glassTex && U.u_glassMap) { gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, glassTex); gl.uniform1i(U.u_glassMap, 1); gl.activeTexture(gl.TEXTURE0); }
             gl.uniform2f(U.u_texel, 1.0 / src.w, 1.0 / src.h);
@@ -11224,8 +11224,14 @@
       rf.busy = false;
       if (seg.key !== key) return;
       if (manual) region = paint(false, rf.size);
-      else region = rfSharpen(rfByColor(core, zone, loop, add));
-      if (!manual && loop) pmSolid(region, paint(true, 1), paint(false, 30));
+      else if (loop) {
+        rf.busy = true; showToast('AI 偵測圈選範圍…');
+        region = await pmLoopAI(paint(true, 1), add); rf.busy = false;
+        if (seg.key !== key) return;
+      } else {
+        region = rfSharpen(rfByColor(core, zone, loop, add));
+        if (pmNoEdge(region, zone, N)) { showToast('這裡沒有偵測到邊緣'); return; }
+      }
       pushUndoSnapshot();
       const old = seg.edit;
       const e = { id: ++rf.serial, v: old ? old.v.slice() : new Uint8Array(N * N), w: old ? old.w.slice() : new Uint8Array(N * N) };
@@ -11372,7 +11378,10 @@
       if (!small) return;
       const st = document.getElementById('stageWrapper').getBoundingClientRect(), p = rfPoint(e);
       // 放在手指的另一側，避免擋到正在畫的地方
-      rf.loupe.style.left = (e.clientX > st.x + st.width / 2 ? st.x + 8 : st.right - RF_LOUPE - 8) + 'px';
+      if (!rf.pts || rf.pts.length < 2) rf.side = 0;
+      const bx = rf.side ? st.right - RF_LOUPE - 8 : st.x + 8;
+      if (e.clientX > bx - 30 && e.clientX < bx + RF_LOUPE + 30 && e.clientY < st.y + RF_LOUPE + 38) rf.side = rf.side ? 0 : 1;
+      rf.loupe.style.left = (rf.side ? st.right - RF_LOUPE - 8 : st.x + 8) + 'px';
       rf.loupe.style.top = (st.y + 8) + 'px';
       const view = Math.max(56, rf.size * 3), z = RF_LOUPE * 2 / view, k = glCanvas.width / p.cw;
       const c = rf.loupe.getContext('2d');
@@ -11717,7 +11726,7 @@
       const w = c.width * state._lastScaleX, h = c.height * state._lastScaleY, l = (c.width - w) / 2, t = (c.height - h) / 2;
       x.drawImage(src.el, 0, 0, c.width, c.height);
       x.save(); x.beginPath(); x.rect(l, t, w, h); x.clip(); paint(x, l, t, w, h); x.restore();
-      pmFillUpload(c, src, true); pmL.full = c; pmL.stale = false; pmL.bg = [1, 0, 0]; pmFlashAt = performance.now(); pmSyncUI();
+      pmFillUpload(c, src, true); pmL.full = c; pmL.bgPaint = paint.view ? { paint, rect: [l, t, w, h] } : null; pmL.stale = false; pmL.bg = [1, 0, 0]; pmFlashAt = performance.now(); pmSyncUI();
     }
     function pmSheet(title, items, cancel) {
       const o = document.createElement('div');
@@ -11777,7 +11786,7 @@
     }
     function pmPerson(img, mask, L) {
       const src = getActiveSourceDimensions();
-      return { img, mask, L, spec: null, el: src.el, sc: [state._lastScaleX, state._lastScaleY], mt: pmTexture(mask), it: img && pmTexture(img),
+      return { n: (pmL.seq = (pmL.seq || 0) + 1), toJSON() { return [this.n, this.L, this.spec]; }, img, mask, L, spec: null, el: src.el, sc: [state._lastScaleX, state._lastScaleY], mt: pmTexture(mask), it: img && pmTexture(img),
         data: mask.getContext('2d').getImageData(0, 0, mask.width, mask.height).data, rt: { t: null } };
     }
     // 把原遮罩中不相連的區塊拆成各自一位
@@ -11900,6 +11909,7 @@
     // 拍完先修選取範圍：暫時把照片開進精修畫面，直接用同一套＋／－工具，完成後還原原本狀態
     async function pmReview(photo, mask) {
       const P = state.portrait, wait = ms => new Promise(r => setTimeout(r, ms));
+      pmL.session = true;
       const ready = async el => { for (let i = 0; i < 300 && !(seg.el === el && seg.settled); i++) await wait(100); return seg.el === el && seg.settled; };
       const KEYS = ['mode', 'uploadedImg', 'ratio', 'ratioFlip', 'crop', 'cropVisual', 'zoom', 'panX', 'panY'], PM = ['full', 'fill', 'people', 'lock', 'bg', 'person', 'sel', 'sig'];
       const old = Object.fromEntries(KEYS.map(k => [k, state[k] && typeof state[k] === 'object' && k !== 'uploadedImg' ? { ...state[k] } : state[k]]));
@@ -11932,9 +11942,10 @@
       seg.key = ''; resizeCanvasForRatio(); pmSyncUI();
       if (old.mode !== 'camera' && oldSeg.edit && await ready(oldSeg.el)) { seg.edit = oldSeg.edit; rf.edits.set(oldSeg.edit.id, oldSeg.edit); rfRefresh(); }
       else if (old.mode !== 'camera') await ready(oldSeg.el);
+      pmL.session = false; pmL.lastMode = state.mode;
       return Boolean(got);
     }
-    document.head.insertAdjacentHTML('beforeend', '<style>body.pm-session #cropOverlay{display:none!important}</style>');
+    document.head.insertAdjacentHTML('beforeend', '<style>body.pm-session #cropOverlay,body.pm-locked #cropOverlay{display:none!important}</style>');
     async function pmAddPerson(file, opt = {}) {
       if (!pmSplit()) { showToast('無偵測到人像'); return; }
       if (!(opt.replace && opt.replace.img) && pmL.people.filter(o => o.img).length >= 4) { showToast('最多匯入 4 個人像'); return; }
@@ -11971,9 +11982,13 @@
       const box = e.target.closest && e.target.closest('#rfTools');
       if (!box || rf.mode) return;
       const paint = pmL.sel && pmL.sel.img && state.portrait.target === 'person' && e.target.closest('[data-rf]');
-      if (paint) { // 匯入的人像：直接塗它自己的遮罩
+      if (paint) { // 匯入的人像：在它自己的照片上開精修工具
         e.preventDefault(); e.stopImmediatePropagation();
-        if (type === 'click') { const v = Number(paint.dataset.rf) > 0 ? 1 : -1; pmL.paint = pmL.paint === v ? 0 : v; showToast(pmL.paint ? (v > 0 ? '塗抹加入範圍' : '塗抹移除範圍') : '結束修改'); }
+        if (type === 'click') (async () => {
+          const o = pmL.sel, m = pmCanvas(o.mask.width, o.mask.height); m.getContext('2d').drawImage(o.mask, 0, 0); pmSelect(null);
+          if (!(await pmReview(o.img, m))) return;
+          pushUndoSnapshot(); const n = pmPerson(o.img, m, o.L); n.spec = o.spec; n.rt = o.rt; Object.assign(o, n);
+        })();
         return;
       }
       if (!box.dataset.why) return;
@@ -12117,9 +12132,16 @@
     window.addEventListener('pointermove', e => { if (e.isPrimary && pmL.down && Math.hypot(e.clientX - pmL.down[0], e.clientY - pmL.down[1]) > 8) pmL.dragged = true; }, true);
     // ---- 相機：鎖定背景 ----
     function pmRatioLabel() {
-      const el = document.getElementById('ratioLabel'), free = pmL.lock && state.mode === 'camera' && state.frameMode === 'none' && pmL.lock.paint.aspect && state.ratio === pmL.lock.ratio0;
-      if (free) { if (el.textContent !== '自由') { pmL.ratioOld = el.textContent; el.textContent = '自由'; } }
-      else if (el.textContent === '自由' && state.ratio !== 'free' && pmL.ratioOld) el.textContent = pmL.ratioOld;
+      const A = pmL.lock && state.mode === 'camera' && state.frameMode === 'none' && pmL.lock.paint.aspect;
+      const pick = r => { const b = document.querySelector('[data-ratio="' + r + '"]'); if (b) b.click(); };
+      if (A && !pmL.lock.picked) { pmL.lock.picked = true; if (state.ratio !== 'free') { pmL.ratioBefore = state.ratio; pick('free'); } pmL.lock.ratio0 = state.ratio; }
+      const free = Boolean(A && state.ratio === pmL.lock.ratio0);
+      document.body.classList.toggle('pm-locked', free);
+      if (!pmL.lock && pmL.ratioBefore) { const r = pmL.ratioBefore; pmL.ratioBefore = null; if (state.ratio === 'free') pick(r); }
+      if (!free) return;
+      let best = [1, 1], err = Infinity;
+      for (let d = 1; d <= 20; d++) { const n = Math.max(1, Math.round(A * d)), e = Math.abs(n / d - A); if (e < err - 0.004) { best = [n, d]; err = e; } }
+      document.getElementById('ratioLabel').textContent = best.join(':');
     }
     function pmLockPill() {
       pmRatioLabel();
@@ -12135,6 +12157,7 @@
     }
     // 依相機畫面大小與鏡像，產生背景層貼圖
     function pmLockSync(src) {
+      if (!pmL.session) { if (pmL.lastMode && pmL.lastMode !== 'camera' && state.mode === 'camera') pmBack(); pmL.lastMode = state.mode; }
       if (pmL.pill || pmL.lock) pmLockPill();
       if (!pmL.lock) return;
       if (state.mode !== 'camera') return;
@@ -12160,7 +12183,8 @@
       return { m, found: Boolean(bytes && bytes.some(v => v > 127)) };
     }
     // 把鎖定背景＋人像開到精修畫面，兩層仍可分開調整
-    async function pmOpenEdit(bg, person, mask) {
+    async function pmOpenEdit(bg, person, mask, resume) {
+      pmL.resume = resume || null; pmL.session = true;
       const comp = pmCanvas(bg.width, bg.height), x = comp.getContext('2d'), cut = pmCanvas(bg.width, bg.height), cx = cut.getContext('2d');
       const md = mask.getContext('2d').getImageData(0, 0, 512, 512), a = pmCanvas(512, 512);
       for (let i = 0; i < md.data.length; i += 4) md.data[i + 3] = md.data[i];
@@ -12176,6 +12200,7 @@
         await new Promise(r => setTimeout(r, 200));
         if (state.mode === 'image' && seg.key !== before && seg.settled) break;
       }
+      pmL.session = false; pmL.lastMode = state.mode;
       if (state.mode !== 'image' || !seg.settled || !pmGL) { showToast('無法分層，已匯入合成圖'); return; }
       pmFillUpload(bg, getActiveSourceDimensions(), true); pmL.full = bg;
       pmL.people = [pmPerson(person, mask, [1, 0, 0])];
@@ -12205,7 +12230,7 @@
         showToast('分割人像中…', 6000);
         const r = await pmSegCanvas(a);
                 if (!(await pmReview(a, r.m))) return;
-        await pmOpenEdit(bg, shot, pmMask512(r.m, box[0] / shot.width * 512, box[1] / shot.height * 512, box[2] / shot.width * 512, box[3] / shot.height * 512));
+        await pmOpenEdit(bg, shot, pmMask512(r.m, box[0] / shot.width * 512, box[1] / shot.height * 512, box[2] / shot.width * 512, box[3] / shot.height * 512), file ? null : { lock: pmL.lock });
       } catch (e) { showToast('處理失敗：' + e.message); } finally { pmL.shooting = false; }
     }
     // 延後註冊，讓快門倒數的監聽先執行
@@ -12274,7 +12299,7 @@
         const src = getActiveSourceDimensions(), [fx, fy, w, h] = pmFrameRect(src), bg = pmCanvas(w, h), x = bg.getContext('2d');
         if (state.mirror && !window.__noMir) { x.translate(w, 0); x.scale(-1, 1); }
         x.drawImage(src.el, fx, fy, w, h, 0, 0, w, h);
-        const L = pmL.lockP; return pmOpenEdit(bg, L.person, L.mask);
+        const L = pmL.lockP; return pmOpenEdit(bg, L.person, L.mask, { lockP: L, people: pmL.people });
       }
       // 速拍：直接存目前合成好的畫面
       const out = await new Promise(done => requestAnimationFrame(() => {
@@ -12287,6 +12312,38 @@
     function pmPersonThenBg(paint) {
       const L = pmL.lockP, bg = pmCanvas(L.person.width, L.person.height);
       paint(bg.getContext('2d'), 0, 0, bg.width, bg.height); pmOpenEdit(bg, L.person, L.mask);
+    }
+    function pmBack() {
+      const r = pmL.resume || {}; pmL.resume = null; pmL.full = null; pmL.bgPaint = null; pmL.tried = null; state.portrait.solo = false;
+      pmResetLayers();
+      if (r.lock) { pmL.lock = r.lock; r.lock.key = ''; }
+      if (r.lockP) { pmL.lockP = r.lockP; pmL.people = r.people; if (pmL.pillP) pmL.pillP.style.display = ''; }
+      pmLockPill(); pmSyncUI();
+    }
+    // 圈選：放大圈到的部分讓 AI 找人像邊緣；AI 認不出時整圈處理
+    async function pmLoopAI(inside, add) {
+      const N = rf.N, src = getActiveSourceDimensions();
+      let x0 = N, y0 = N, x1 = 0, y1 = 0;
+      for (let i = 0; i < N * N; i++) if (inside[i] > 0.5) { const x = i % N, y = i / N | 0; x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+      if (x1 <= x0 || y1 <= y0) return inside;
+      const mx = (x1 - x0) * 0.25, my = (y1 - y0) * 0.25; x0 = Math.max(0, x0 - mx); y0 = Math.max(0, y0 - my); x1 = Math.min(N, x1 + mx); y1 = Math.min(N, y1 + my);
+      try {
+        const crop = pmCanvas(Math.max(2, Math.round((x1 - x0) / N * src.w)), Math.max(2, Math.round((y1 - y0) / N * src.h)));
+        crop.getContext('2d').drawImage(src.el, x0 / N * src.w, y0 / N * src.h, crop.width, crop.height, 0, 0, crop.width, crop.height);
+        const { m, found } = await pmSegCanvas(crop);
+        if (!found) return inside;
+        const c = pmCanvas(N, N).getContext('2d', { willReadFrequently: true }); c.drawImage(m, x0, y0, x1 - x0, y1 - y0);
+        const d = c.getImageData(0, 0, N, N).data;
+        const region = inside.map((v, i) => v * (add ? d[i * 4] : 255 - d[i * 4]) / 255);
+        const sum = a => a.reduce((t, v) => t + v, 0);
+        return sum(region) < sum(inside) * 0.03 ? inside : region;
+      } catch (e) { return inside; }
+    }
+    // 結果一路填到允許範圍的外框＝沒有邊緣擋住
+    function pmNoEdge(region, zone, N) {
+      let edge = 0, hit = 0;
+      for (let i = N; i < N * N - N; i++) if (zone[i] > 0.5 && (zone[i - 1] <= 0.5 || zone[i + 1] <= 0.5 || zone[i - N] <= 0.5 || zone[i + N] <= 0.5)) { edge++; if (region[i] > 0.5) hit++; }
+      return edge > 0 && hit / edge > 0.6;
     }
     function pmResetLayers() { pmL.bg = [1,0,0]; pmL.person = [1,0,0]; pmL.sig = null; if (pmL.fill) { gl.deleteTexture(pmL.fill.tex); pmL.fill = null; } pmL.stale = false; pmL.people = null; pmL.lockP = null; if (pmL.pillP) pmL.pillP.style.display = 'none'; pmL.gone = null; pmL.paint = 0; pmL.resplit = false; if (pmL.sel) pmSelect(null); }
     // 目前可見的原圖縮圖；換照片或改裁切／檢視時，位置歸零
@@ -12360,6 +12417,11 @@
         v.s = Math.max(1, Math.min(4, v.s * k));
         if (o[0] > 0.001) v.x = c(v.x + 2 * lx / o[0]); if (o[1] > 0.001) v.y = c(v.y + 2 * ly / o[1]);
         pmL.lock.key = ''; return;
+      }
+      if (state.portrait.target === 'bg' && pmL.bgPaint && pmL.full && pmL.fill) {
+        const { paint, rect } = pmL.bgPaint, v = paint.view, o = paint.over, c = n => Math.max(-1, Math.min(1, n));
+        v.s = Math.max(1, Math.min(4, v.s * k)); if (o[0] > 0.001) v.x = c(v.x + 2 * dx / o[0]); if (o[1] > 0.001) v.y = c(v.y + 2 * dy / o[1]);
+        paint(pmL.full.getContext('2d'), ...rect); pmFillUpload(pmL.full, getActiveSourceDimensions(), true); return;
       }
       const names = [state.portrait.target], next = { bg: pmL.bg, person: pmL.person };
       const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -12715,7 +12777,8 @@
         // 手勢中只重畫位置或檢視有變的那一層，另一層沿用
         const key = JSON.stringify([L, state._lastEffZoom, state._lastEffPanX, state._lastEffPanY, lw, lh, sp, getCurrentSliderValues(), pmL.fillN]);
         const slot = typeof id2 === 'string' ? keys : id2, kn = typeof id2 === 'string' ? id2 : 'key';
-        if (slot[kn] === key && (pmL.busy || (pmL.people && performance.now() - slot[kn + 'T'] < 600))) return;
+        const cam = state.mode === 'camera';
+        if (slot[kn] === key && !(cam && name === 'bg') && (pmL.busy || (cam && srcT) || (pmL.people && performance.now() - slot[kn + 'T'] < 600))) return;
         slot[kn] = key; slot[kn + 'T'] = performance.now();
         const p = pmPreset(sp.presetId);
         state.preset = p;
@@ -12731,6 +12794,7 @@
           glassSeed = liveSeed;
         }
         gl.bindFramebuffer(gl.FRAMEBUFFER, o.f);
+        pmL.noMir = name === 'person' && Boolean(srcT);
         draw(p, Object.assign({}, getCurrentSliderValues(), sp.sliders), lw, lh, L, srcT);
       });
       glassTex = main.tex; lastGlassSize = main.size; lastGlassSeed = main.seed;
