@@ -4860,6 +4860,8 @@
       if ((state.mode === 'review' || state.mode === 'image') && !state.isEditingCompletedStrip) {
         cw = Math.round(cw * 1.5); ch = Math.round(ch * 1.5);
       }
+      const lockA = pmL.lock && state.mode === 'camera' && state.frameMode === 'none' && pmL.lock.paint.aspect;
+      if (lockA) { const a = Math.abs(state.devRot || 0) === 90 ? 1 / lockA : lockA; cw = Math.round(a >= 1 ? 1280 : 1280 * a); ch = Math.round(a >= 1 ? 1280 / a : 1280); }
       if (glCanvas.width !== cw || glCanvas.height !== ch) {
         glCanvas.width = cw;
         glCanvas.height = ch;
@@ -11645,6 +11647,7 @@
     // 回傳背景層要用的貼圖；來源換成裁切後的畫布時，把補好的畫面搬過去
     function pmFillTex() {
       const F = pmL.fill; if (!F) return null;
+      if (F.lock) return F.tex;
       const src = getActiveSourceDimensions();
       if (src.el !== F.el) {
         if (pmDiff(pmThumb(src), F.sig)) { pmResetLayers(); return null; }
@@ -11735,7 +11738,8 @@
           i.onchange = async () => {
             try {
               const img = await createImageBitmap(i.files[0]);
-              pmSetBg((x, l, t, w, h) => { const k = Math.max(w / img.width, h / img.height); x.drawImage(img, l + (w - img.width * k) / 2, t + (h - img.height * k) / 2, img.width * k, img.height * k); });
+              const paint = (x, l, t, w, h) => { const k = Math.max(w / img.width, h / img.height); x.save(); x.beginPath(); x.rect(l, t, w, h); x.clip(); x.drawImage(img, l + (w - img.width * k) / 2, t + (h - img.height * k) / 2, img.width * k, img.height * k); x.restore(); };
+              paint.aspect = img.width / img.height; pmSetBg(paint);
             } catch (e) { showToast('無法讀取這張圖片'); }
           };
           i.click();
@@ -11746,7 +11750,7 @@
     let pmPassImport = false;
     document.getElementById('fileInput').addEventListener('click', e => {
       const P = state.portrait;
-      if (!pmPassImport && P.mode && state.mode === 'camera' && state.frameMode === 'none') {
+      if (!pmPassImport && P.mode && state.mode === 'camera') {
         e.preventDefault();
         const items = [{ text: '背景', run: pmBgPicker }];
         if (pmL.lock) items.push({ text: '人像', run: () => { const i = document.createElement('input'); i.type = 'file'; i.accept = 'image/*'; i.onchange = () => pmLockShoot(i.files[0]); i.click(); } });
@@ -11831,7 +11835,7 @@
           void main(){ vec2 q=gl_FragCoord.xy/u_size, v=vec2(q.x,1.0-q.y);
             vec2 c=((v-0.5)/max(u_zoom,0.05))*u_scale+0.5+u_pan; c=(c-0.5-u_t*u_scale)/u_s+0.5;
             if(c.x<0.0||c.x>1.0||c.y<0.0||c.y>1.0) discard;
-            float m=texture2D(u_m,c).r; vec3 o=mix(texture2D(u_a,q).rgb,vec3(1.0),u_flash);
+            float m=texture2D(u_m,c).r, k=0.002; m=min(m,min(min(texture2D(u_m,c+vec2(k,0.0)).r,texture2D(u_m,c-vec2(k,0.0)).r),min(texture2D(u_m,c+vec2(0.0,k)).r,texture2D(u_m,c-vec2(0.0,k)).r))); m=smoothstep(0.4,0.8,m); vec3 o=mix(texture2D(u_a,q).rgb,vec3(1.0),u_flash);
             if(u_sel>0.5){ float e=0.004/u_s, a=texture2D(u_m,c+vec2(e,0.0)).r, b=texture2D(u_m,c-vec2(e,0.0)).r, d=texture2D(u_m,c+vec2(0.0,e)).r, f=texture2D(u_m,c-vec2(0.0,e)).r;
               if(max(max(a,b),max(d,f))>0.5 && min(min(a,b),min(d,f))<0.5){ o=vec3(1.0,0.87,0.2); m=1.0; } }
             gl_FragColor=vec4(o,m); }`));
@@ -11952,9 +11956,9 @@
         showToast('分割人像中…', 8000);
         let bytes = await aiSegment(a); if (bytes) bytes = aiClean(bytes);
         if (!pmL.people || getActiveSourceDimensions().el !== el) return;
-        if (!opt.full && (!bytes || !bytes.some((v, i) => i % 4 === 0 && v > 127))) { showToast('無偵測到人像'); return; }
+        if (!opt.full && (!bytes || !bytes.some(v => v > 127))) { showToast('無偵測到人像'); return; }
         const m = pmCanvas(AI_SIZE, AI_SIZE), md = m.getContext('2d').createImageData(AI_SIZE, AI_SIZE);
-        for (let i = 0; i < md.data.length; i += 4) { md.data[i] = md.data[i + 1] = md.data[i + 2] = bytes ? bytes[i] : 0; md.data[i + 3] = 255; }
+        for (let i = 0; i < md.data.length; i += 4) { md.data[i] = md.data[i + 1] = md.data[i + 2] = bytes ? bytes[i >> 2] : 0; md.data[i + 3] = 255; }
         m.getContext('2d').putImageData(md, 0, 0);
         if (opt.full && !(await pmReview(a, m))) return;
         if (!pmL.people || getActiveSourceDimensions().el !== el) return;
@@ -12127,9 +12131,9 @@
       let b = pmL.pill;
       if (!b) {
         b = pmL.pill = document.createElement('button'); b.type = 'button'; b.textContent = '背景已鎖定（點此解除）';
-        b.style.cssText = 'position:absolute;left:12px;bottom:56px;z-index:30;padding:6px 12px;border-radius:999px;background:rgba(28,25,23,.85);border:1px solid #fbbf24;color:#fef3c7;font-size:12px';
-        b.onclick = () => { pmL.lock = null; pmResetLayers(); pmLockPill(); };
-        document.getElementById('stageWrapper').appendChild(b);
+        b.style.cssText = 'padding:4px 10px;border-radius:999px;border:1px solid #fbbf24;color:#fef3c7;font-size:11px';
+        b.onclick = () => { pmL.lock = null; pmResetLayers(); pmLockPill(); resizeCanvasForRatio(); };
+        document.getElementById('pmResetBtn').after(b);
       }
       b.style.display = pmL.lock && state.mode === 'camera' ? '' : 'none';
     }
@@ -12137,14 +12141,17 @@
     function pmLockSync(src) {
       if (pmL.pill || pmL.lock) pmLockPill();
       if (!pmL.lock) return;
-      if (state.mode !== 'camera') { if (pmL.fill && pmL.fill.lock) pmResetLayers(); return; }
+      if (state.mode !== 'camera') return;
+      const rot = state.devRot || 0, A = pmL.lock.paint.aspect;
+      if (A && state.frameMode === 'none' && Math.abs(glCanvas.width / glCanvas.height - (Math.abs(rot) === 90 ? 1 / A : A)) > 0.01) resizeCanvasForRatio();
       if (!state._lastScaleX || !src.w) return;
       const mir = Boolean(pmGL && pmGL.cover && pmGL.cover.u_mirror > 0.5), sc = [state._lastScaleX, state._lastScaleY];
-      const key = [src.w, src.h, mir, ...sc].join();
+      const key = [src.w, src.h, mir, rot, ...sc].join();
       if (pmL.fill && pmL.fill.lock && pmL.lock.key === key) return;
       const c = pmCanvas(src.w, src.h), x = c.getContext('2d'), w = src.w * sc[0], h = src.h * sc[1];
       if (mir) { x.translate(src.w, 0); x.scale(-1, 1); }
-      pmL.lock.paint(x, (src.w - w) / 2, (src.h - h) / 2, w, h);
+      const side = Math.abs(rot) === 90, W = side ? h : w, H = side ? w : h;
+      x.translate(src.w / 2, src.h / 2); x.rotate(-rot * Math.PI / 180); pmL.lock.paint(x, -W / 2, -H / 2, W, H);
       pmFillUpload(c, src, true); pmL.fill.lock = true; pmL.lock.key = key;
     }
     function pmFrameRect(src) { const w = Math.round(src.w * state._lastScaleX), h = Math.round(src.h * state._lastScaleY); return [(src.w - w) / 2, (src.h - h) / 2, w, h]; }
@@ -12152,9 +12159,9 @@
     async function pmSegCanvas(a) {
       let bytes = await aiSegment(a); if (bytes) bytes = aiClean(bytes);
       const m = pmCanvas(AI_SIZE, AI_SIZE), d = m.getContext('2d').createImageData(AI_SIZE, AI_SIZE);
-      for (let i = 0; i < d.data.length; i += 4) { d.data[i] = d.data[i + 1] = d.data[i + 2] = bytes ? bytes[i] : 0; d.data[i + 3] = 255; }
+      for (let i = 0; i < d.data.length; i += 4) { d.data[i] = d.data[i + 1] = d.data[i + 2] = bytes ? bytes[i >> 2] : 0; d.data[i + 3] = 255; }
       m.getContext('2d').putImageData(d, 0, 0);
-      return { m, found: Boolean(bytes && bytes.some((v, i) => i % 4 === 0 && v > 127)) };
+      return { m, found: Boolean(bytes && bytes.some(v => v > 127)) };
     }
     // 把鎖定背景＋人像開到精修畫面，兩層仍可分開調整
     async function pmOpenEdit(bg, person, mask) {
@@ -12185,7 +12192,8 @@
       try {
         const src = getActiveSourceDimensions(), [fx, fy, w, h] = pmFrameRect(src), paint = pmL.lock.paint;
         const shot = pmCanvas(w, h), sx = shot.getContext('2d'), bg = pmCanvas(w, h);
-        paint(bg.getContext('2d'), 0, 0, w, h);
+        const r0 = !file && state.devRot || 0, side0 = Math.abs(r0) === 90, bx = bg.getContext('2d');
+        bx.translate(w / 2, h / 2); bx.rotate(-r0 * Math.PI / 180); paint(bx, -(side0 ? h : w) / 2, -(side0 ? w : h) / 2, side0 ? h : w, side0 ? w : h); bx.setTransform(1, 0, 0, 1, 0, 0);
         let photo, box = [0, 0, w, h];
         if (file) {
           photo = await createImageBitmap(file);
@@ -12195,18 +12203,21 @@
           sx.drawImage(src.el, fx, fy, w, h, 0, 0, w, h); sx.setTransform(1, 0, 0, 1, 0, 0);
         }
         if (photo) sx.drawImage(photo, ...box);
+        const rot = !file && state.devRot || 0;
+        if (rot) { [shot, bg].forEach(c => { const t = pmCanvas(c.width, c.height); t.getContext('2d').drawImage(c, 0, 0); const side = Math.abs(rot) === 90; c.width = side ? t.height : t.width; c.height = side ? t.width : t.height; const x = c.getContext('2d'); x.translate(c.width / 2, c.height / 2); x.rotate(rot * Math.PI / 180); x.drawImage(t, -t.width / 2, -t.height / 2); }); box = [0, 0, shot.width, shot.height]; }
         const a = pmCanvas(box[2], box[3]); a.getContext('2d').drawImage(photo || shot, 0, 0, a.width, a.height);
         showToast('分割人像中…', 6000);
         const r = await pmSegCanvas(a);
         if (file && !r.found) { showToast('無偵測到人像'); return; }
         if (!file && !(await pmReview(a, r.m))) return;
-        await pmOpenEdit(bg, shot, pmMask512(r.m, box[0] / w * 512, box[1] / h * 512, box[2] / w * 512, box[3] / h * 512));
+        await pmOpenEdit(bg, shot, pmMask512(r.m, box[0] / shot.width * 512, box[1] / shot.height * 512, box[2] / shot.width * 512, box[3] / shot.height * 512));
       } catch (e) { showToast('處理失敗：' + e.message); } finally { pmL.shooting = false; }
     }
-    window.addEventListener('click', e => {
-      if (!pmL.lock || state.mode !== 'camera' || state.captureMode !== 'edit' || state.frameMode !== 'none' || !shutterBtnEl.contains(e.target)) return;
+    // 延後註冊，讓快門倒數的監聽先執行
+    setTimeout(() => shutterBtnEl.addEventListener('click', e => {
+      if (!pmL.lock || state.mode !== 'camera' || state.captureMode !== 'edit' || state.frameMode !== 'none') return;
       e.stopImmediatePropagation(); e.preventDefault(); pmLockShoot();
-    }, true);
+    }, true), 0);
     function pmResetLayers() { pmL.bg = [1,0,0]; pmL.person = [1,0,0]; pmL.sig = null; if (pmL.fill) { gl.deleteTexture(pmL.fill.tex); pmL.fill = null; } pmL.stale = false; pmL.people = null; pmL.gone = null; pmL.paint = 0; pmL.resplit = false; if (pmL.sel) pmSelect(null); }
     // 目前可見的原圖縮圖；換照片或改裁切／檢視時，位置歸零
     function pmCheckSource() {
@@ -12499,13 +12510,13 @@
         void main(){ vec2 uv=gl_FragCoord.xy/u_size; vec4 s=texture2D(u_a,uv);
           for(int i=0;i<8;i++){ float a=float(i)*0.7854; vec2 d=vec2(cos(a),sin(a))*u_r; s+=texture2D(u_a,uv+d)+texture2D(u_a,uv+d*0.5); }
           gl_FragColor=vec4(s.rgb/17.0,1.0); }`);
-      const comp = make(cover + `uniform sampler2D u_a, u_b, u_c; uniform vec2 u_size; uniform float u_mix, u_flash, u_side, u_edge; uniform vec2 u_line; uniform vec3 u_bg, u_fg, u_bg0, u_fg0; uniform sampler2D u_rawA, u_rawB; uniform float u_z0; uniform vec2 u_pan0;
+      const comp = make(cover + `uniform sampler2D u_a, u_b, u_c; uniform vec2 u_size; uniform float u_mix, u_flash, u_side, u_edge; uniform vec2 u_line; uniform vec3 u_bg, u_fg, u_bg0, u_fg0; uniform float u_tight; uniform sampler2D u_rawA, u_rawB; uniform float u_z0; uniform vec2 u_pan0;
         vec2 lay(vec2 v, vec3 L){ vec2 q=((v-0.5)/max(u_zoom,0.05))*u_scale+0.5+u_pan; return (q-0.5-L.yz*u_scale)/L.x+0.5; }
         vec2 tex(vec2 v, vec3 L, vec3 B){ vec2 q=(lay(v,L)-0.5)*B.x+B.yz*u_scale+0.5; vec2 w=(q-0.5-u_pan0)*u_z0/u_scale+0.5; return vec2(w.x,1.0-w.y); }
         float out01(vec2 t){ return (t.x<0.0||t.x>1.0||t.y<0.0||t.y>1.0) ? 1.0 : 0.0; }
         vec3 raw(sampler2D t, vec2 v, vec3 L){ vec2 q=lay(v,L); if(u_mirror>0.5)q.x=1.0-q.x; return texture2D(t,q).rgb; }
         float mk(vec2 v, vec3 L){ vec2 q=lay(v,L); if(q.x<0.0||q.x>1.0||q.y<0.0||q.y>1.0) return 0.0; if(u_mirror>0.5)q.x=1.0-q.x; return texture2D(u_mask,q).r; }
-        void main(){ vec2 uv=gl_FragCoord.xy/u_size; vec2 pv=tex(v_uv,u_fg,u_fg0), bv=tex(v_uv,u_bg,u_bg0); float m=mk(v_uv,u_fg); float oa=out01(pv), ob=out01(bv);
+        void main(){ vec2 uv=gl_FragCoord.xy/u_size; vec2 pv=tex(v_uv,u_fg,u_fg0), bv=tex(v_uv,u_bg,u_bg0); float m=mk(v_uv,u_fg); if(u_tight>0.5){ vec2 k=u_maskTexel*1.2/max(u_fg.x,0.2); m=min(m,min(min(mk(v_uv+vec2(k.x,0.0),u_fg),mk(v_uv-vec2(k.x,0.0),u_fg)),min(mk(v_uv+vec2(0.0,k.y),u_fg),mk(v_uv-vec2(0.0,k.y),u_fg)))); m=smoothstep(0.4,0.8,m); } float oa=out01(pv), ob=out01(bv);
           vec3 bg=texture2D(u_b,bv).rgb; vec4 c=texture2D(u_c,bv); if(ob>0.5){ bg=raw(u_rawB,v_uv,u_bg); c=vec4(bg,c.a); }
           bg=mix(bg,c.rgb,u_mix);
           vec3 o=mix(bg,mix(texture2D(u_a,pv).rgb,raw(u_rawA,v_uv,u_fg),oa),m);
@@ -12573,7 +12584,7 @@
       if (pmGL && prog === pmGL.comp) { const id = [1, 0, 0], off = rf.mode || state.isEditingCompletedStrip, k = pmL.baked || { bg: id, person: id, z: 1, pan: [0, 0] }, u = n => gl.getUniformLocation(prog, n);
         [['u_bg', pmL.bg], ['u_fg', pmL.person], ['u_bg0', k.bg], ['u_fg0', k.person]].forEach(([n, v]) => gl.uniform3f(u(n), ...(off ? id : v)));
         [['u_rawA', pmL.srcTex, 4], ['u_rawB', pmL.fill && !rf.mode ? pmL.fill.tex : pmL.srcTex, 5]].forEach(([n, t, i]) => { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, t); gl.uniform1i(u(n), i); });
-        gl.uniform1f(u('u_z0'), k.z); gl.uniform2f(u('u_pan0'), ...k.pan); }
+        gl.uniform1f(u('u_tight'), seg.person && (pmMoved() || (pmL.fill && pmL.fill.custom)) ? 1 : 0); gl.uniform1f(u('u_z0'), k.z); gl.uniform2f(u('u_pan0'), ...k.pan); }
       gl.drawArrays(gl.TRIANGLES, 0, 6);
       gl.activeTexture(gl.TEXTURE0);
     }
