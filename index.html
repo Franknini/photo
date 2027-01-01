@@ -5968,7 +5968,7 @@
         polaroidTheme: state.polaroidTheme,
         boothTheme: (typeof boothState !== 'undefined' && boothState.theme) ? boothState.theme : 'cream',
         stripCells: (state.isEditingCompletedStrip && state.stripEdit && Array.isArray(state.stripEdit.rawShots))
-          ? state.stripEdit.rawShots.map(r => ({ presetId: r.presetId, sliders: { ...(r.sliders || {}) }, fxId: r.fxId || 'none', portrait: r.portrait ? JSON.parse(JSON.stringify(r.portrait)) : null, pOn: Boolean(r.pOn), blur: r.blur }))
+          ? state.stripEdit.rawShots.map(r => ({ presetId: r.presetId, sliders: { ...(r.sliders || {}) }, fxId: r.fxId || 'none', pmOn: r.pmOn, plain: r.plain, portrait: r.portrait ? JSON.parse(JSON.stringify(r.portrait)) : null, blur: r.blur }))
           : null
       };
     }
@@ -6039,8 +6039,8 @@
               state.stripEdit.rawShots[i].presetId = cell.presetId;
               state.stripEdit.rawShots[i].sliders = { ...(cell.sliders || {}) };
               state.stripEdit.rawShots[i].fxId = cell.fxId || 'none';
+              state.stripEdit.rawShots[i].pmOn = cell.pmOn; state.stripEdit.rawShots[i].plain = cell.plain;
               if (cell.portrait) state.stripEdit.rawShots[i].portrait = JSON.parse(JSON.stringify(cell.portrait));
-              state.stripEdit.rawShots[i].pOn = Boolean(cell.pOn);
               if (cell.blur != null) state.stripEdit.rawShots[i].blur = cell.blur;
               state.stripEdit.rawShots[i]._renderSig = '';
               state.stripEdit.rawShots[i]._fxRenderSig = '';
@@ -8066,7 +8066,7 @@
         const idx = state.stripEdit.targetIdx;
         boothState.retakeSlotIdx = idx;
         boothState.retakeBackupRawShots = state.stripEdit.rawShots.map(r => ({
-          portrait: r.portrait, mask: r.mask, blur: r.blur, pOn: r.pOn,
+          pmOn: r.pmOn, plain: r.plain, portrait: r.portrait, mask: r.mask, blur: r.blur,
           rawCanvas: r.rawCanvas,
           presetId: r.presetId,
           sliders: { ...(r.sliders || {}) },
@@ -8223,7 +8223,7 @@
     });
 
     function captureRawShotRecord() {
-      const src = getActiveSourceDimensions();
+      const src = pmL.full ? (c => ({ el: c, w: c.width, h: c.height }))(pmCompose()) : getActiveSourceDimensions(); // 鎖定背景：存合成後的畫面
       const cw0 = glCanvas.width || 840;
       const ch0 = glCanvas.height || 570;
       const _cAsp0 = cw0 / Math.max(1, ch0);
@@ -8261,12 +8261,11 @@
       let portrait = null, mask = null;
       if (state.portrait.mode) {
         const P = state.portrait, slots = { bg: P.slots.bg, person: P.slots.person };
-        slots[P.target] = pmWorking();
         portrait = JSON.parse(JSON.stringify(slots));
-        if (seg.done && seg.last) mask = pmCellMaskFrom(seg.last.d, seg.last.w, seg.last.h, sx / src.w, sy / src.h, sw / src.w, sh / src.h);
+        if (seg.done && seg.last && !pmL.full) mask = pmCellMaskFrom(seg.last.d, seg.last.w, seg.last.h, sx / src.w, sy / src.h, sw / src.w, sh / src.h);
       }
       return {
-        portrait, mask, blur: state.portrait.blur, pOn: Boolean(portrait),
+        portrait, mask, blur: state.portrait.blur,
         rawCanvas: cv,
         presetId: state.preset ? state.preset.id : 'original_none',
         sliders: getCurrentSliderValues(),
@@ -8328,7 +8327,7 @@
 
     function renderRawShotThroughPreset(rawRec) {
       // 各格回傳自己的畫布，避免兩側共用
-      if (rawRec.pOn && rawRec.portrait) return pmRenderCell(rawRec, renderPlainShot);
+      if (pmCellOn(rawRec) && rawRec.portrait) return pmRenderCell(rawRec, renderPlainShot);
       return renderPlainShot(rawRec);
     }
     function renderPlainShot(rawRec) {
@@ -8466,7 +8465,7 @@
       const cells = [];
       for (let i = 0; i < state.stripEdit.rawShots.length; i++) {
         const rec = state.stripEdit.rawShots[i];
-        if (rec.pOn && rec.portrait) rec.portrait[state.portrait.target] = { presetId: rec.presetId, sliders: { ...(rec.sliders || {}) } };
+        if (pmCellOn(rec) && rec.portrait) rec.portrait[state.portrait.target] = { presetId: rec.presetId, sliders: { ...(rec.sliders || {}) } };
         const sig = rec.presetId + '|' + JSON.stringify(rec.sliders || {}) + pmCellKey(rec);
         if (!rec._cachedCanvas || (!onlyThemeChange && rec._renderSig !== sig)) {
           rec._cachedCanvas = renderRawShotThroughPreset(rec);
@@ -9483,19 +9482,16 @@
           sliders: { ...(r.sliders || {}) },
           fxId: r.fxId || 'none',
           _detectedFaces: r._detectedFaces,
-          portrait: r.portrait ? JSON.parse(JSON.stringify(r.portrait)) : null,
-          pOn: Boolean(r.portrait),
+          pmOn: r.pmOn, plain: r.plain, portrait: r.portrait ? JSON.parse(JSON.stringify(r.portrait)) : null,
           mask: r.mask,
           blur: r.blur
         })),
-        allSamePreset: allSame && new Set(recs.map(r => r.portrait ? JSON.stringify([r.portrait.bg.presetId, r.portrait.person.presetId]) : JSON.stringify([r.presetId, r.presetId]))).size === 1,
+        allSamePreset: allSame && (!state.portrait.mode || new Set(recs.map(r => JSON.stringify(r.portrait ? [r.portrait.bg.presetId, r.portrait.person.presetId] : [r.presetId, r.presetId]))).size === 1),
         targetIdx: (typeof initialTargetIdx === 'number' && initialTargetIdx >= 0 && initialTargetIdx < recs.length)
           ? initialTargetIdx
           : (allSame ? 'all' : 0),
         cells: []
       };
-      // 各格是否人像由拍攝當下的模式決定；一般模式拍的格不再被分成人像
-      state.portrait.mode = state.stripEdit.rawShots.some(r => r.pOn);
       const bHud = document.getElementById('boothHud');
       if (bHud) bHud.classList.add('hidden');
       const focusIdx = (typeof state.stripEdit.targetIdx === 'number') ? state.stripEdit.targetIdx : 0;
@@ -10991,14 +10987,16 @@
       if (cellRaf || !state.isEditingCompletedStrip) return;
       cellRaf = requestAnimationFrame(() => { cellRaf = 0; if (state.isEditingCompletedStrip) rebuildEditableStripCanvas(); });
     }
-    // 不變式：格子的 presetId／sliders 永遠等於「目前目標」的那一側；只處理有開人像的格子
+    // 不變式：格子的 presetId／sliders 永遠等於「目前目標」的那一側
     function pmInitCells() {
       const P = state.portrait;
-      if (!state.stripEdit) return;
+      if (!P.mode || !state.stripEdit) return;
       state.stripEdit.rawShots.forEach(r => {
-        if (!r.pOn) return;
+        const own = { presetId: r.presetId, sliders: { ...(r.sliders || {}) } };
         if (r.blur == null) r.blur = P.blur;
-        if (!r.portrait) { const own = { presetId: r.presetId, sliders: { ...(r.sliders || {}) } }; r.portrait = { bg: own, person: { presetId: own.presetId, sliders: { ...own.sliders } } }; }
+        if (r.pmOn === undefined) r.pmOn = Boolean(r.portrait);
+        if (!r.pmOn) return;
+        if (!r.portrait) r.portrait = { bg: own, person: { presetId: own.presetId, sliders: { ...own.sliders } } };
         const s = r.portrait[P.target];
         r.presetId = s.presetId;
         r.sliders = { ...r.sliders, ...s.sliders };
@@ -11011,7 +11009,7 @@
     }
     function pmRenderCell(rec, plain) {
       const P = state.portrait;
-      if (pmCellKey(rec)) pmEnsureCellMask(rec);
+      pmEnsureCellMask(rec);
       if (!rec.mask) return plain(rec);
       const layer = side => {
         const s = rec.portrait[side];
@@ -11022,8 +11020,8 @@
         cover: { u_zoom: 1, u_mirror: 0, u_scale: [1, 1], u_pan: [0, 0], u_maskTexel: [1 / 256, 1 / 256] } };
       return jobCompose(job, rec.mask);
     }
-    // 拍貼格子是否要走人像合成：每格依自己的 pOn 決定，不受目前模式影響
-    const pmCellKey = rec => rec.pOn && rec.portrait ? JSON.stringify([rec.portrait, rec.blur, rec.mask && rec.mask.v]) : '';
+    // 拍貼格子是否要走人像合成
+    const pmCellKey = rec => pmCellOn(rec) && rec.portrait ? JSON.stringify([rec.portrait, rec.blur, rec.mask && rec.mask.v]) : '';
 
     // ---------- 拼貼編輯：選到的格子閃白（整個人像或整個背景）----------
     let stripFlash = null, stripFlashWanted = false;
@@ -11049,7 +11047,7 @@
       base.getContext('2d').drawImage(canvas, 0, 0);
       E.cells.forEach((cell, i) => {
         const rec = E.rawShots[i];
-        if (!rec || !rec.pOn || !rec.mask || (typeof E.targetIdx === 'number' && E.targetIdx !== i)) return;
+        if (!rec || !rec.mask || (typeof E.targetIdx === 'number' && E.targetIdx !== i)) return;
         const n = rec.mask.n, m = Object.assign(document.createElement('canvas'), { width: n, height: n });
         const id = new ImageData(n, n);
         for (let k = 0; k < n * n; k++) {
@@ -11111,7 +11109,7 @@
     }
     function pmSetCellBlur(v) {
       const t = state.stripEdit.targetIdx;
-      state.stripEdit.rawShots.forEach((r, i) => { if (r.pOn && (typeof t !== 'number' || t === i)) r.blur = v; });
+      state.stripEdit.rawShots.forEach((r, i) => { if (typeof t !== 'number' || t === i) r.blur = v; });
       pmRebuildStrip();
     }
 
@@ -11929,17 +11927,6 @@
       const c = v => Math.max(-1, Math.min(1, v));
       list.forEach(o => { const ns = Math.max(0.2, Math.min(4, o.L[0] * k)), r = ns / o.L[0]; o.L = [ns, c(o.L[1] * r + dx), c(o.L[2] * r + dy)]; });
     }
-    // 群組一起縮放＋平移：各層依自己的限制移動，到極限的層停住、其餘繼續（避免整組卡死）
-    function pmGroupZoom(list, k, dx = 0, dy = 0) {
-      const c = v => Math.max(-1, Math.min(1, v));
-      let f = k;
-      list.forEach(o => {
-        const t = Math.max(0.2, Math.min(4, o.L[0] * k));
-        if (Math.abs(t - o.L[0] * k) > 1e-9) f = Math.min(f, t / o.L[0]);
-      });
-      if (!(f > 0)) return;
-      list.forEach(o => { const ns = Math.max(0.2, Math.min(4, o.L[0] * f)), r = ns / o.L[0]; o.L = [ns, c(o.L[1] * r + dx), c(o.L[2] * r + dy)]; });
-    }
     function pmShiftBg(k, dx, dy) {
       if (pmL.bgPaint && pmL.full) { // 換過的背景：在完整原圖上移動取景
         const { paint, rect } = pmL.bgPaint, v = paint.view, o = paint.over, c = a => Math.max(-1, Math.min(1, a));
@@ -12511,6 +12498,63 @@
       });
       return out;
     }
+    // ---- 拼貼編輯：每一格可各自是人像或一般 ----
+    function pmCellOn(r) { return r.pmOn === undefined ? Boolean(r.portrait) : r.pmOn; }
+    function pmStripList() { const E = state.stripEdit, t = E.targetIdx; return typeof t === 'number' ? [E.rawShots[t]] : E.rawShots; }
+    function pmStripSetMode(on) {
+      const P = state.portrait;
+      if (pmL.stripGlobal == null) pmL.stripGlobal = P.mode;
+      pushUndoSnapshot();
+      pmStripList().forEach(r => {
+        if (pmCellOn(r) === on) return;
+        const now = { presetId: r.presetId, sliders: { ...r.sliders } };
+        if (on) r.plain = now; // 記住一般模式的設定；人像設定留在 r.portrait
+        else if (r.plain) { r.presetId = r.plain.presetId; r.sliders = { ...r.plain.sliders }; }
+        r.pmOn = on;
+      });
+      P.mode = on; pmL.stripLabel = null;
+      if (on) { if (!seg.model) segLoad(); pmInitCells(); }
+      pmStripFocus(); pmSyncUI();
+    }
+    // 依選到的格子更新頂部按鈕（混合時顯示 -）
+    setInterval(() => {
+      const P = state.portrait, label = document.getElementById('portraitLabel');
+      if (!state.isEditingCompletedStrip || !state.stripEdit) {
+        if (pmL.stripGlobal != null) { P.mode = pmL.stripGlobal; pmL.stripGlobal = null; pmL.stripLabel = null; pmSyncUI(); }
+        return;
+      }
+      const list = pmStripList(), n = list.filter(pmCellOn).length, text = n === 0 ? '一般' : n === list.length ? '人像' : '-';
+      if (text === pmL.stripLabel && label.textContent === text) return;
+      if (pmL.stripGlobal == null) pmL.stripGlobal = P.mode;
+      if (text !== pmL.stripLabel) { P.mode = n > 0; if (P.mode) pmInitCells(); pmL.stripLabel = text; pmSyncUI(); }
+      label.textContent = text;
+    }, 300);
+    // 背景＋人像一起選：套用同一個變換，背景到極限時兩邊都停
+    function pmMoveBoth(k, dx, dy) {
+      const cam = pmLockCam(), live = pmL.pSel && !pmL.people ? [{ L: pmL.person }] : null;
+      const list = live || (pmL.pSel ? pmL.people : pmL.picks);
+      list.forEach(o => { k = Math.max(0.2 / o.L[0], Math.min(4 / o.L[0], k)); });
+      const clamp = (v, lim) => Math.max(-lim, Math.min(lim, v));
+      const P0 = cam ? pmL.lock && pmL.lock.paint : pmL.bgPaint && pmL.full && pmL.bgPaint.paint;
+      let kk, tx, ty;
+      if (P0 && P0.view) {
+        const v = P0.view, o = P0.over || [0, 0], r = cam && state.frameMode === 'none' ? state.devRot || 0 : 0;
+        const [lx, ly] = r === 90 ? [dy, -dx] : r === -90 || r === 270 ? [-dy, dx] : r ? [-dx, -dy] : [dx, dy];
+        const s1 = Math.max(1, Math.min(4, v.s * k)); kk = s1 / v.s; v.s = s1;
+        const o1 = [0, 1].map(i => (1 + o[i]) * kk - 1);
+        const nx = o1[0] > 0.001 ? clamp(v.x + 2 * lx / o1[0], 1) : v.x, ny = o1[1] > 0.001 ? clamp(v.y + 2 * ly / o1[1], 1) : v.y;
+        const gx = (nx - v.x) * Math.max(0, o1[0]) / 2, gy = (ny - v.y) * Math.max(0, o1[1]) / 2;
+        v.x = nx; v.y = ny;
+        [tx, ty] = r === 90 ? [-gy, gx] : r === -90 || r === 270 ? [gy, -gx] : r ? [-gx, -gy] : [gx, gy];
+        if (cam) pmL.lock.key = ''; else { P0(pmL.full.getContext('2d'), ...pmL.bgPaint.rect); pmFillUpload(pmL.full, getActiveSourceDimensions(), true); }
+      } else {
+        const [s0, x, y] = pmL.bg, ns = Math.max(1, Math.min(4, s0 * k)), lim = (ns - 1) / 2; kk = ns / s0;
+        const nx = clamp(x * kk + dx, lim), ny = clamp(y * kk + dy, lim);
+        tx = nx - x * kk; ty = ny - y * kk; pmL.bg = [ns, nx, ny];
+      }
+      pmShift(list, kk, tx, ty);
+      if (live) pmL.person = live[0].L;
+    }
     function pmResetLayers() { pmL.bg = [1,0,0]; pmL.person = [1,0,0]; pmL.sig = null; if (pmL.fill) { gl.deleteTexture(pmL.fill.tex); pmL.fill = null; } pmL.stale = false; pmL.people = null; pmL.lockP = null; if (pmL.pillP) pmL.pillP.style.display = 'none'; pmL.gone = null; pmL.paint = 0; pmL.resplit = false; pmL.bgSel = false; pmL.pSel = false; if (pmL.picks.length) pmSelectSet([]); pmL.ref = null; state.portrait.solo = false; pmBgFrame(); }
     // 目前可見的原圖縮圖；換照片或改裁切／檢視時，位置歸零
     function pmCheckSource() {
@@ -12574,6 +12618,7 @@
       const cam = pmLockCam();
       if (!cam && !pmL.fill && !pmL.full) { if (!pmL.job) pmInpaint(); return; }
       if (!pmL.pushed) { pushUndoSnapshot(); pmL.pushed = true; }
+      if (pmL.bgSel && (pmL.picks.length || pmL.pSel)) return pmMoveBoth(k, dx, dy);
       if (pmL.bgSel) {
         const P0 = cam && pmL.lock && pmL.lock.paint;
         if (P0 && P0.view) { // 鎖定背景：在完整原圖上移動取景
@@ -12582,18 +12627,10 @@
           v.s = Math.max(1, Math.min(4, v.s * k));
           if (o[0] > 0.001) v.x = c(v.x + 2 * lx / o[0]); if (o[1] > 0.001) v.y = c(v.y + 2 * ly / o[1]);
           pmL.lock.key = '';
-        } else if (pmL.bgPaint && pmL.full) { // 換過的背景：在完整原圖上移動取景
-          const { paint, rect } = pmL.bgPaint, v = paint.view, o = paint.over, c = a => Math.max(-1, Math.min(1, a));
-          v.s = Math.max(1, Math.min(4, v.s * k)); if (o[0] > 0.001) v.x = c(v.x + 2 * dx / o[0]); if (o[1] > 0.001) v.y = c(v.y + 2 * dy / o[1]);
-          paint(pmL.full.getContext('2d'), ...rect); pmFillUpload(pmL.full, getActiveSourceDimensions(), true);
-        } else {
-          const [s0, x, y] = pmL.bg, ns = Math.max(1, Math.min(4, s0 * k)), r = ns / s0, lim = (ns - 1) / 2, c = a => Math.max(-lim, Math.min(lim, a));
-          pmL.bg = [ns, c(x * r + dx), c(y * r + dy)];
-        }
+        } else pmShiftBg(k, dx, dy);
       }
-      // 人像層：逐層套自己的極限；背景＋人像一起選按時，到極限的一方停住、另一方繼續
-      if (pmL.pSel) { if (pmL.people) pmGroupZoom(pmL.people, k, dx, dy); else { const o = { L: pmL.person }; pmGroupZoom([o], k, dx, dy); pmL.person = o.L; } }
-      else if (pmL.picks.length) pmGroupZoom(pmL.picks, k, dx, dy);
+      if (pmL.pSel) { if (pmL.people) pmShift(pmL.people, k, dx, dy); else { const o = { L: pmL.person }; pmShift([o], k, dx, dy); pmL.person = o.L; } }
+      else if (pmL.picks.length) pmShift(pmL.picks, k, dx, dy);
     }
     function pmZoom(z) { // 回傳 true 表示手勢已用在圖層上
       if (!pmLayerOn()) return false;
@@ -12605,7 +12642,7 @@
 
     function pmSave() {
       const P = state.portrait;
-      if (P.mode && !(state.isEditingCompletedStrip && state.stripEdit)) P.slots[P.target] = pmWorking();
+      if (P.mode && state.isEditingCompletedStrip) { P.slots[P.target] = pmWorking(); }
       savedStore.portrait = { slots: P.slots, blur: P.blur };
       persistSavedStore();
     }
@@ -12622,43 +12659,8 @@
       renderPresets();
       syncSlidersUI();
     }
-    // 人像按鈕：顯示目前目標（全部／人／背景）的人像狀態；
-    // 選取「全部」且格子人像／一般混雜時顯示「-」，按下可在全部人像／全部一般／還原之間切換
-    function pmPortraitBtnState() {
-      if (state.portrait.target !== 'all' || !state.stripEdit) return { on: Boolean(state.portrait.mode), mixed: false };
-      const recs = state.stripEdit.rawShots.filter(r => r.pOn);
-      const mixed = Boolean(state.stripEdit.rawShots.some(r => r.pOn)) && recs.length > 0 && recs.length < state.stripEdit.rawShots.length;
-      return { on: mixed ? null : recs.length > 0, mixed };
-    }
-    function pmCycleAllPortrait() {
-      const E = state.stripEdit;
-      if (!E) return;
-      const { on, mixed } = pmPortraitBtnState();
-      pushUndoSnapshot();
-      if (!mixed && !on) {
-        // 全部一般 → 全部人像：先載入分割模型才能幫各格算遮罩
-        segLoad().then(() => {
-          E.rawShots.forEach(r => {
-            r.pOn = true;
-            if (!r.portrait) { const own = { presetId: r.presetId, sliders: { ...(r.sliders || {}) } }; r.portrait = { bg: own, person: { presetId: own.presetId, sliders: { ...own.sliders } } }; }
-            if (r.blur == null) r.blur = state.portrait.blur;
-          });
-          state.portrait.mode = true;
-          pmInitCells(); pmRebuildStrip(); pmSyncUI();
-        });
-        return;
-      }
-      // 全部人像（或混雜「-」）→ 全部一般：人像資料保留，切回人像時會還原
-      state.portrait.mode = false;
-      E.rawShots.forEach(r => { r.pOn = false; });
-      pmRebuildStrip(); pmSyncUI();
-    }
-    // 人像切換按鈕：拍貼編輯「全部」目標時循環（人像→一般→人像），其他情況走選單
-    function pmPortraitToggle() {
-      if (state.isEditingCompletedStrip && state.stripEdit && state.portrait.target === 'all') { pmCycleAllPortrait(); return; }
-      $('portraitMenu').classList.toggle('hidden');
-    }
     function pmSetMode(on) {
+      if (state.isEditingCompletedStrip && state.stripEdit) return pmStripSetMode(on);
       const P = state.portrait;
       if (P.mode === on) return;
       pushUndoSnapshot();
@@ -12696,14 +12698,8 @@
       if (state.isEditingCompletedStrip && state.stripEdit) {
         P.target = t;
         pmStripFlashEnd();
-        if (t !== 'all') {
-          // 從「全部」切回人像／背景：把各格的人像設定套回去再重繪
-          // 全部一般時切回人像＝全部人像：先載入分割模型，再逐格標記
-          const wasPlainAll = P.target === 'all' && !state.portrait.mode;
-          if (wasPlainAll) P.mode = true;
-          const go = () => { pmInitCells(); pmStripFocus(); };
-          if (wasPlainAll) segLoad().then(go); else go();
-        }
+        pmInitCells();
+        pmStripFocus();
         pmSyncUI();
         stripFlashWanted = true; // 等拼貼重繪完再閃
         return;
@@ -12726,17 +12722,13 @@
     function pmSyncUI() {
       const P = state.portrait, $ = id => document.getElementById(id);
       if (!$('portraitToggleBtn')) return;
-      // 拍貼編輯「全部」目標：人像按鈕顯示各格狀態（混雜時「-」），按下循環切換；人像列暫時隱藏
-      const stripAll = Boolean(state.isEditingCompletedStrip && state.stripEdit && P.target === 'all');
-      const pbs = stripAll ? pmPortraitBtnState() : null;
-      $('portraitLabel').textContent = stripAll ? (pbs.mixed ? '-' : (pbs.on ? '人像' : '一般')) : (P.mode ? '人像' : '一般');
-      $('portraitLabel').classList.toggle('text-rose-300', stripAll && !pbs.mixed && pbs.on);
-      $('portraitTargetBar').classList.toggle('hidden', !P.mode || stripAll);
-      $('portraitBlurRow').classList.toggle('hidden', !P.mode || stripAll);
+      $('portraitLabel').textContent = P.mode ? '人像' : '一般';
       document.querySelectorAll('[data-pmode]').forEach(b => {
         const active = (b.dataset.pmode === 'on') === P.mode;
         ['bg-amber-100/15', 'border', 'border-amber-200/35'].forEach(c => b.classList.toggle(c, active));
       });
+      $('portraitTargetBar').classList.toggle('hidden', !P.mode);
+      $('portraitBlurRow').classList.toggle('hidden', !P.mode);
       document.querySelectorAll('[data-ptarget]').forEach(b => b.classList.toggle('pm-on', state.isEditingCompletedStrip ? b.dataset.ptarget === P.target : b.dataset.ptarget === 'bg' ? pmL.bgSel : Boolean(pmL.picks.length || pmL.pSel)));
       document.querySelectorAll('[data-ptarget]').forEach(b => { b.textContent = b.dataset.ptarget === 'bg' ? '背景' : '人像'; });
       const retake = document.getElementById('pmRetakeBtn'); if (retake) retake.textContent = P.target === 'bg' ? '重拍背景' : pmL.sel ? '重拍人像' : '加拍人像';
@@ -12779,7 +12771,7 @@
       row.innerHTML = `<div class="flex justify-between text-[11px] text-sky-100"><span>虛化 <span id="portraitBlurNote"></span></span><span id="valPortraitBlur"></span></div>
         <input id="sliderPortraitBlur" type="range" min="0" max="100" class="w-full h-4" />`;
       $('sliderShadowLift').closest('.grid').prepend(row);
-      $('portraitToggleBtn').addEventListener('click', e => { e.stopPropagation(); pmPortraitToggle(); });
+      $('portraitToggleBtn').addEventListener('click', e => { e.stopPropagation(); $('portraitMenu').classList.toggle('hidden'); });
       document.addEventListener('click', () => $('portraitMenu').classList.add('hidden'));
       w.querySelectorAll('[data-pmode]').forEach(b => b.addEventListener('click', () => pmSetMode(b.dataset.pmode === 'on')));
       bar.querySelectorAll('[data-ptarget]').forEach(b => b.addEventListener('click', () => pmButton(b.dataset.ptarget)));
