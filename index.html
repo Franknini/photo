@@ -6026,7 +6026,7 @@
         if (snap.crop) { state.crop = { ...snap.crop }; state.cropVisual = { top: 0, bottom: 0, left: 0, right: 0 }; }
         if (typeof snap.zoom === 'number') setZoom(snap.zoom);
         if (typeof snap.panX === 'number') state.panX = snap.panX;
-        if (snap.layers) { pmL.bg = [...snap.layers.bg]; pmL.person = [...snap.layers.person]; pmSelect(null); pmL.people = pmCopy(snap.layers.people); pmL.sig = null; }
+        if (snap.layers) { pmL.bg = [...snap.layers.bg]; pmL.person = [...snap.layers.person]; pmSelect(null); pmL.people = pmCopy(snap.layers.people); pmL.sig = null; pmL.ref = null; }
         if (typeof snap.panY === 'number') state.panY = snap.panY;
         state.polaroidTheme = snap.polaroidTheme;
         if (typeof setBoothTheme === 'function' && snap.boothTheme) {
@@ -7674,7 +7674,7 @@
       if (rf.mode) { rf.hide = true; cancelAnimationFrame(rafId); render(performance.now()); rf.hide = false; }
       if (perfLite()) { perf.full = true; cancelAnimationFrame(rafId); render(performance.now()); perf.full = false; }
       if (stripFlash) { pmStripFlashEnd(); cancelAnimationFrame(rafId); render(performance.now()); }
-      state._pmRaw = state.portrait.mode && !state.isEditingCompletedStrip ? captureSourceCanvas() : null;
+      state._pmRaw = state.portrait.mode && !state.isEditingCompletedStrip ? (pmL.full ? pmCompose() : captureSourceCanvas()) : null;
       pmRefineForCapture();
       const c = document.createElement('canvas');
       c.width = glCanvas.width;
@@ -11576,10 +11576,10 @@
     let pmGL = null, pmFlashAt = 0;
 
     // ---- 人像雙圖層：s=縮放，x/y=位移（畫面比例，y 向上） ----
-    const pmL = { picks: [], bgSel: false, bg:[1,0,0], person:[1,0,0], sig:null, busy:false, baked:null, hole:null, pushed:false, warned:false, last:0, prog:null, rt:null };
+    const pmL = { pSel: false, picks: [], bgSel: false, bg:[1,0,0], person:[1,0,0], sig:null, busy:false, baked:null, hole:null, pushed:false, warned:false, last:0, prog:null, rt:null };
     const pmMoved = () => Boolean(pmL.people) || [pmL.bg, pmL.person].some(t => t[0] !== 1 || t[1] || t[2]);
     const pmLockCam = () => Boolean(pmL.lock || pmL.lockP) && state.mode === 'camera';
-    const pmLayerOn = () => state.portrait.mode && (state.portrait.solo || pmLockCam()) && !rf.mode && (seg.person || pmLockCam()) && pmGL && pmGL.cover && !state.isEditingCompletedStrip && (state.mode === 'image' || state.mode === 'review' || pmLockCam());
+    const pmLayerOn = () => state.portrait.mode && state.portrait.solo && !rf.mode && (seg.person || pmLockCam()) && pmGL && pmGL.cover && !state.isEditingCompletedStrip && (state.mode === 'image' || state.mode === 'review' || pmLockCam());
     // ---- AI 補背景（LaMa 壓縮版，裝置端執行） ----
     const PM_FILL_URL = 'https://huggingface.co/othytenk/lama-int4-int8/resolve/main/lama_int4_int8_r4.onnx';
     function pmFillWorkerMain() {
@@ -11865,26 +11865,45 @@
       gl.disable(gl.BLEND); program = null;
     }
     // 選取：picks＝點到的人像，bgSel＝背景；選到誰，拖移縮放就動誰
-    function pmSelectSet(list) {
-      const P = state.portrait, had = pmL.picks.length;
-      if (P.target === 'person') {
-        if (!had) P.slots.person = pmWorking();
-        const last = list[list.length - 1];
-        if (had || list.length) pmLoad((last && last.spec) || P.slots.person);
-      }
-      pmL.picks = list; pmL.sel = list.length === 1 ? list[0] : null;
-      pmL.selSpec = JSON.stringify(pmWorking()); pmL.lastShared = list.length ? null : pmL.selSpec;
-      pmL.paint = 0; P.solo = Boolean(list.length || pmL.bgSel);
+    function pmSelectSet(list) { pmL.picks = list; pmL.sel = list.length === 1 ? list[0] : null; pmSelChange(); }
+    function pmSelect(o) { pmSelectSet(o ? [o] : []); }
+    const pmKey = x => JSON.stringify([x.presetId, x.sliders]);
+    function pmItems() { // 目前選到的東西與各自的設定
+      const P = state.portrait, out = [];
+      if (pmL.bgSel) out.push({ get: () => P.slots.bg, set: v => { P.slots.bg = v; } });
+      pmL.picks.forEach(o => out.push({ get: () => o.spec || P.slots.person, set: v => { o.spec = v; } }));
+      if (pmL.pSel) out.push({ get: () => P.slots.person, set: v => { P.slots.person = v; (pmL.people || []).forEach(o => o.spec = null); } });
+      return out;
+    }
+    function pmSelChange() {
+      const P = state.portrait;
+      if (pmL.picks.length || pmL.pSel) P.target = 'person'; else if (pmL.bgSel) P.target = 'bg';
+      P.solo = Boolean(pmL.picks.length || pmL.bgSel || pmL.pSel);
+      const it = pmItems()[0]; if (it && it.get()) pmLoad(it.get());
+      pmL.refSpec = pmWorking(); pmL.ref = pmKey(pmL.refSpec); pmL.asking = false; pmL.paint = 0;
       pmSyncUI(); pmPeopleBar();
     }
-    function pmSelect(o) { pmSelectSet(o ? [o] : []); }
-    // 切換濾鏡目標時保留選取
+    // 濾鏡／微調有變動：只套到選取的東西；沒選不變；原設定不同先問
+    function pmSpecTick() {
+      const cur = pmWorking(), k = pmKey(cur);
+      if (!pmL.ref) { pmL.ref = k; pmL.refSpec = cur; return; }
+      if (pmL.asking || k === pmL.ref) return;
+      const items = pmItems(), put = () => { items.forEach(it => it.set(JSON.parse(JSON.stringify(cur)))); pmL.ref = k; pmL.refSpec = cur; pmL.asking = false; };
+      const keep = () => { pmLoad(pmL.refSpec); pmL.ref = pmKey(pmWorking()); pmL.asking = false; };
+      if (!items.length) { keep(); showToast('請先選取背景或人像'); return; }
+      if (new Set(items.map(it => pmKey(it.get()))).size <= 1) return put();
+      pmL.asking = true;
+      setTimeout(() => pmSheet('選取的項目設定不同，要一起變更嗎？', [{ text: '一起變更', run: put }], keep), 0);
+    }
     function pmButton(t) {
-      const keep = pmL.picks;
-      if (keep.length) pmSelectSet([]);
-      pmSetTarget(t);
-      if (keep.length && t === 'person') pmSelectSet(keep);
-      else if (keep.length) { pmL.picks = keep; pmL.sel = keep.length === 1 ? keep[0] : null; state.portrait.solo = true; pmSyncUI(); pmPeopleBar(); }
+      if (state.isEditingCompletedStrip) return pmSetTarget(t);
+      if (t === 'bg') pmL.bgSel = !pmL.bgSel;
+      else if (state.mode === 'camera') pmL.pSel = !pmL.pSel;
+      else if (pmL.picks.length) { pmL.picks = []; pmL.sel = null; }
+      else if (pmSplit()) { pmL.picks = [...pmL.people]; pmL.sel = pmL.picks.length === 1 ? pmL.picks[0] : null; }
+      else showToast('無偵測到人像');
+      if (pmL.picks.length) pmInpaint();
+      pmSelChange();
     }
     function pmTap(nx, ny) {
       const P = state.portrait;
@@ -11896,14 +11915,11 @@
         return o.data[(Math.floor(u[1] * o.mask.height) * o.mask.width + Math.floor(u[0] * o.mask.width)) * 4] > 127;
       });
       if (hit) {
-        if (P.target !== 'person') pmButton('person');
-        pmSelectSet(pmL.picks.includes(hit) ? pmL.picks.filter(o => o !== hit) : pmL.picks.concat(hit));
+        pmL.picks = pmL.picks.includes(hit) ? pmL.picks.filter(o => o !== hit) : pmL.picks.concat(hit);
+        pmL.sel = pmL.picks.length === 1 ? pmL.picks[0] : null;
         if (pmL.picks.length) pmInpaint();
-      } else {
-        pmL.bgSel = !pmL.bgSel;
-        if (pmL.bgSel && P.target !== 'bg') pmButton('bg');
-        P.solo = Boolean(pmL.bgSel || pmL.picks.length); pmSyncUI();
-      }
+      } else pmL.bgSel = !pmL.bgSel;
+      pmSelChange();
     }
     function pmShift(list, k, dx, dy) {
       const c = v => Math.max(-1, Math.min(1, v));
@@ -11924,16 +11940,17 @@
       if (!pmL.bgSel || !state.portrait.mode || rf.mode || (state.mode !== 'image' && state.mode !== 'review')) { if (c) c.style.display = 'none'; return; }
       const wrap = document.getElementById('stageWrapper');
       if (!c) { c = pmL.frameCv = pmCanvas(1, 1); c.style.cssText = 'position:absolute;pointer-events:none;z-index:14;max-width:none'; wrap.appendChild(c); }
-      const r = glCanvas.getBoundingClientRect(), wr = wrap.getBoundingClientRect();
-      let X, Y, W, H, img;
-      if (pmL.bgPaint && pmL.full && pmL.bgPaint.paint.img) {
-        const { view: v, over: o, img: im } = pmL.bgPaint.paint; W = 1 + o[0]; H = 1 + o[1]; X = -o[0] * (1 - v.x) / 2; Y = -o[1] * (1 - v.y) / 2; img = im;
-      } else {
-        const sc = [state._lastScaleX, state._lastScaleY], pan = [state._lastEffPanX, state._lastEffPanY], z = state._lastEffZoom, L = pmL.bg;
-        [X, Y] = [0, 1].map(i => (-0.5 * L[0] + L[i + 1] * sc[i] - pan[i]) * z / sc[i] + 0.5);
-        W = L[0] * z / sc[0]; H = L[0] * z / sc[1];
-        img = pmL.fill ? pmL.fill.canvas : getActiveSourceDimensions().el;
+      const cr = glCanvas.getBoundingClientRect(), wr = wrap.getBoundingClientRect(), f = Math.min(cr.width / glCanvas.width, cr.height / glCanvas.height);
+      const r = { width: glCanvas.width * f, height: glCanvas.height * f };
+      r.left = cr.left + (cr.width - r.width) / 2; r.top = cr.top + (cr.height - r.height) / 2;
+      const sc = [state._lastScaleX, state._lastScaleY], pan = [state._lastEffPanX, state._lastEffPanY], z = state._lastEffZoom, L = pmL.bg;
+      let q = [0, 0, 1, 1], img = pmL.fill ? pmL.fill.canvas : getActiveSourceDimensions().el;
+      if (pmL.bgPaint && pmL.full && pmL.bgPaint.paint.img) { // 換過的背景：顯示整張原圖
+        const { paint: { view: v, over: o, img: im }, rect: [l, t, w, h] } = pmL.bgPaint, FW = pmL.full.width, FH = pmL.full.height;
+        q = [(l - o[0] * w * (1 - v.x) / 2) / FW, (t - o[1] * h * (1 - v.y) / 2) / FH, (1 + o[0]) * w / FW, (1 + o[1]) * h / FH]; img = im;
       }
+      const [X, Y] = [0, 1].map(i => ((q[i] - 0.5) * L[0] + 0.5 + L[i + 1] * sc[i] - 0.5 - pan[i]) * z / sc[i] + 0.5);
+      const [W, H] = [0, 1].map(i => q[i + 2] * L[0] * z / sc[i]);
       c.style.display = '';
       const key = [X, Y, W, H, r.left, r.top, r.width, r.height, pmL.fillN || 0].map(a => a.toFixed(3)).join();
       if (key === pmL.frameKey) return;
@@ -11977,11 +11994,11 @@
       const P = state.portrait, wait = ms => new Promise(r => setTimeout(r, ms));
       pmL.session = true;
       const ready = async el => { for (let i = 0; i < 300 && !(seg.el === el && seg.settled); i++) await wait(100); return seg.el === el && seg.settled; };
-      const KEYS = ['mode', 'uploadedImg', 'ratio', 'ratioFlip', 'crop', 'cropVisual', 'zoom', 'panX', 'panY'], PM = ['picks', 'bgSel', 'bgPaint', 'full', 'fill', 'people', 'lock', 'bg', 'person', 'sel', 'sig'];
+      const KEYS = ['mode', 'uploadedImg', 'ratio', 'ratioFlip', 'crop', 'cropVisual', 'zoom', 'panX', 'panY'], PM = ['pSel', 'picks', 'bgSel', 'bgPaint', 'full', 'fill', 'people', 'lock', 'bg', 'person', 'sel', 'sig'];
       const old = Object.fromEntries(KEYS.map(k => [k, state[k] && typeof state[k] === 'object' && k !== 'uploadedImg' ? { ...state[k] } : state[k]]));
       const oldPm = Object.fromEntries(PM.map(k => [k, pmL[k]])), oldP = { mode: P.mode, solo: P.solo, target: P.target };
       const oldSeg = { el: seg.el, edit: seg.edit }, undo = undoStack.splice(0), redo = redoStack.splice(0);
-      Object.assign(pmL, { full: null, fill: null, people: null, lock: null, bg: [1, 0, 0], person: [1, 0, 0], sel: null, sig: null, picks: [], bgSel: false, bgPaint: null });
+      Object.assign(pmL, { full: null, fill: null, people: null, lock: null, bg: [1, 0, 0], person: [1, 0, 0], sel: null, sig: null, picks: [], pSel: false, bgSel: false, bgPaint: null });
       Object.assign(P, { mode: true, solo: false, target: 'person' });
       Object.assign(state, { mode: 'image', uploadedImg: photo, ratio: 'free', ratioFlip: false, crop: { top: 0, bottom: 0, left: 0, right: 0 }, cropVisual: { top: 0, bottom: 0, left: 0, right: 0 }, zoom: 1, panX: 0, panY: 0 });
       seg.key = ''; resizeCanvasForRatio(); pmSyncUI(); pmPeopleBar();
@@ -12039,7 +12056,7 @@
         const o = pmPerson(img, mask, [1, 0, 0]), old = opt.replace;
         if (old && pmL.people.includes(old)) { o.spec = old.spec; if (!old.img) (pmL.gone = pmL.gone || []).push(old); pmSelect(null); pmL.people = pmL.people.map(x => x === old ? o : x); if (!pmL.fill) pmInpaint(); }
         else pmL.people = pmL.people.concat(o);
-        if (state.portrait.target !== 'person') pmButton('person');
+        
         pmSelect(o); showToast(old ? '已換成重拍的人像' : '已加入人像');
       } catch (e) { showToast('匯入失敗：' + e.message); }
     }
@@ -12224,6 +12241,7 @@
     // 依相機畫面大小與鏡像，產生背景層貼圖
     function pmLockSync(src) {
       pmBgFrame();
+      if (state.isEditingCompletedStrip && pmL.full) { pmL.full = null; pmL.bgPaint = null; pmResetLayers(); }
       if (!pmL.session) { if (pmL.lastMode && pmL.lastMode !== 'camera' && state.mode === 'camera') pmBack(); pmL.lastMode = state.mode; }
       if (pmL.pill || pmL.lock) pmLockPill();
       if (!pmL.lock) return;
@@ -12250,7 +12268,7 @@
       return { m, found: Boolean(bytes && bytes.some(v => v > 127)) };
     }
     // 把鎖定背景＋人像開到精修畫面，兩層仍可分開調整
-    async function pmOpenEdit(bg, person, mask, resume) {
+    async function pmOpenEdit(bg, person, mask, resume, paint, T) {
       pmL.resume = resume || null; pmL.session = true;
       const comp = pmCanvas(bg.width, bg.height), x = comp.getContext('2d'), cut = pmCanvas(bg.width, bg.height), cx = cut.getContext('2d');
       const md = mask.getContext('2d').getImageData(0, 0, 512, 512), a = pmCanvas(512, 512);
@@ -12273,8 +12291,9 @@
       pmL.session = false; pmL.lastMode = state.mode; pmL.preMask = null;
       if (state.mode !== 'image' || !seg.settled || !pmGL) { showToast('無法分層，已匯入合成圖'); return; }
       pmFillUpload(bg, getActiveSourceDimensions(), true); pmL.full = bg;
-      pmL.people = [pmPerson(person, mask, [1, 0, 0])];
-      pmSetTarget('person'); pmSyncUI();
+      if (paint && paint.view) { paint(pmCanvas(bg.width, bg.height).getContext('2d'), 0, 0, bg.width, bg.height); pmL.bgPaint = { paint, rect: [0, 0, bg.width, bg.height] }; } else pmL.bgPaint = null;
+      pmL.people = [pmPerson(person, mask, T || [1, 0, 0])];
+      pmSelChange();
     }
     // file 有值＝匯入人像；否則拍目前相機畫面（精修模式）
     async function pmLockShoot(file) {
@@ -12300,7 +12319,7 @@
         showToast('分割人像中…', 6000);
         const r = await pmSegCanvas(a);
                 if (!(await pmReview(a, r.m))) return;
-        await pmOpenEdit(bg, shot, pmMask512(r.m, box[0] / shot.width * 512, box[1] / shot.height * 512, box[2] / shot.width * 512, box[3] / shot.height * 512), file ? null : { lock: pmL.lock });
+        await pmOpenEdit(bg, shot, pmMask512(r.m, box[0] / shot.width * 512, box[1] / shot.height * 512, box[2] / shot.width * 512, box[3] / shot.height * 512), file ? null : { lock: pmL.lock }, pmL.lock && pmL.lock.paint);
       } catch (e) { showToast('處理失敗：' + e.message); } finally { pmL.shooting = false; }
     }
     // 延後註冊，讓快門倒數的監聽先執行
@@ -12325,18 +12344,6 @@
     ['pointerup', 'pointercancel', 'touchend', 'touchcancel'].forEach(t => window.addEventListener(t, () => document.body.classList.remove('pm-cropping'), true));
     // 圈選：圈內整塊補上或清掉，只有外圍一圈靠自動判斷
     const pmSolid = (region, inside, band) => region.forEach((v, i) => { if (inside[i] > 0.5 && band[i] < 0.1) region[i] = 1; });
-    // 人像濾鏡不同
-    function pmMixed(shared) { return Boolean(pmL.people && pmL.people.some(o => o.spec && JSON.stringify(o.spec) !== shared)); }
-    function pmAsk() {
-      pmL.asking = true;
-      const cancel = () => { pmLoad(JSON.parse(pmL.lastShared)); state.portrait.slots.person = pmWorking(); pmL.lastShared = JSON.stringify(pmWorking()); pmL.asking = false; pmSyncUI(); };
-      setTimeout(() => pmSheet('人像的濾鏡不同，要所有人像一起變更嗎？', [{ text: '全部變更', run: () => { pmL.people.forEach(o => o.spec = null); pmL.lastShared = JSON.stringify(pmWorking()); pmL.asking = false; } }], cancel), 0);
-    }
-    window.addEventListener('click', e => {
-      if (!state.portrait.mode || state.portrait.target !== 'person' || pmL.sel || !pmMixed(pmL.lastShared)) return;
-      for (let el = e.target, i = 0; el && i < 4; el = el.parentElement, i++) if (el.textContent.trim() === '微調') {
-        e.stopImmediatePropagation(); e.preventDefault(); showToast('人像濾鏡不同，請先長按人像按鈕再點選其中一個人像', 4000); return; }
-    }, true);
     // 先匯入人像：鎖定人像，相機畫面當背景
     async function pmLockPerson(file) {
       try {
@@ -12369,7 +12376,10 @@
         const src = getActiveSourceDimensions(), [fx, fy, w, h] = pmFrameRect(src), bg = pmCanvas(w, h), x = bg.getContext('2d');
         if (state.mirror && !window.__noMir) { x.translate(w, 0); x.scale(-1, 1); }
         x.drawImage(src.el, fx, fy, w, h, 0, 0, w, h);
-        const L = pmL.lockP; return pmOpenEdit(bg, L.person, L.mask, { lockP: L, people: pmL.people });
+        const L = pmL.lockP, f = Math.min(w / L.person.width, h / L.person.height), bw = L.person.width * f, bh = L.person.height * f;
+        const person = pmCanvas(w, h); person.getContext('2d').drawImage(L.person, (w - bw) / 2, (h - bh) / 2, bw, bh);
+        const mask = pmMask512(L.mask, (w - bw) / 2 / w * 512, (h - bh) / 2 / h * 512, bw / w * 512, bh / h * 512);
+        return pmOpenEdit(bg, person, mask, { lockP: L, people: pmL.people }, null, pmL.people && pmL.people[0] ? [...pmL.people[0].L] : null);
       }
       // 速拍：直接存目前合成好的畫面
       const out = await new Promise(done => requestAnimationFrame(() => {
@@ -12381,7 +12391,7 @@
     // 先人像後背景：視同拍好背景，走精修流程
     function pmPersonThenBg(paint) {
       const L = pmL.lockP, bg = pmCanvas(L.person.width, L.person.height);
-      paint(bg.getContext('2d'), 0, 0, bg.width, bg.height); pmOpenEdit(bg, L.person, L.mask);
+      paint(bg.getContext('2d'), 0, 0, bg.width, bg.height); pmOpenEdit(bg, L.person, L.mask, null, paint);
     }
     function pmBack() {
       const r = pmL.resume || {}; pmL.resume = null; pmL.full = null; pmL.bgPaint = null; pmL.tried = null; state.portrait.solo = false;
@@ -12462,16 +12472,31 @@
       x.drawImage(cut, 0, 0);
       return out;
     }
-    async function pmBoothLocked(raw) {
-      if (pmL.baking) return;
-      pmL.baking = true;
-      let bytes = null;
-      try { showToast('合成背景中…'); bytes = await aiSegment(raw); if (bytes) bytes = aiClean(bytes); } catch (e) {}
-      try { startBoothPending(pmBake(raw, bytes), false); }
-      catch (e) { showToast('背景合成失敗：' + e.message); startBoothPending(raw, false); }
-      finally { pmL.baking = false; }
+    function pmBoothLocked(raw) {
+      const z = Math.max(state._lastEffZoom, 0.05), W = raw.width, H = raw.height, w = W * state._lastScaleX / z, h = H * state._lastScaleY / z;
+      const mirrored = Boolean(state.mirror && !window.__noMir), paint = pmL.lock.paint;
+      const rect = [W * (0.5 + (mirrored ? -1 : 1) * state._lastEffPanX) - w / 2, H * (0.5 + state._lastEffPanY) - h / 2, w, h];
+      const bg = pmCanvas(W, H), x = bg.getContext('2d');
+      paint(x, 0, 0, W, H); paint(x, ...rect);
+      startBoothPending(raw, false);
+      if (pmL.fill) { gl.deleteTexture(pmL.fill.tex); pmL.fill = null; }
+      pmL.full = bg; pmL.bgPaint = paint.view ? { paint, rect } : null; pmL.bg = [1, 0, 0]; pmL.person = [1, 0, 0];
     }
-    function pmResetLayers() { pmL.bg = [1,0,0]; pmL.person = [1,0,0]; pmL.sig = null; if (pmL.fill) { gl.deleteTexture(pmL.fill.tex); pmL.fill = null; } pmL.stale = false; pmL.people = null; pmL.lockP = null; if (pmL.pillP) pmL.pillP.style.display = 'none'; pmL.gone = null; pmL.paint = 0; pmL.resplit = false; pmL.bgSel = false; if (pmL.picks.length) pmSelectSet([]); state.portrait.solo = false; pmBgFrame(); }
+    // 確認這一格時，把分層結果合成一張（之後的拼貼編輯用）
+    function pmCompose() {
+      const src = getActiveSourceDimensions(), W = src.w, H = src.h, out = pmCanvas(W, H), x = out.getContext('2d');
+      const box = L => [(0.5 - 0.5 * L[0] + L[1] * state._lastScaleX) * W, (0.5 - 0.5 * L[0] + L[2] * state._lastScaleY) * H, L[0] * W, L[0] * H];
+      x.drawImage(pmL.full, ...box(pmL.bg));
+      (pmL.people || [{ L: pmL.person }]).forEach(o => {
+        const mw = o.data ? o.mask.width : seg.last.w, mh = o.data ? o.mask.height : seg.last.h, id = new ImageData(mw, mh);
+        for (let i = 0; i < mw * mh; i++) id.data[i * 4 + 3] = o.data ? o.data[i * 4] : seg.last.d[i];
+        const m = pmCanvas(mw, mh); m.getContext('2d').putImageData(id, 0, 0);
+        const cut = pmCanvas(W, H), cx = cut.getContext('2d'); cx.drawImage(o.img || src.el, 0, 0, W, H); cx.globalCompositeOperation = 'destination-in'; cx.drawImage(m, 0, 0, W, H);
+        x.drawImage(cut, ...box(o.L));
+      });
+      return out;
+    }
+    function pmResetLayers() { pmL.bg = [1,0,0]; pmL.person = [1,0,0]; pmL.sig = null; if (pmL.fill) { gl.deleteTexture(pmL.fill.tex); pmL.fill = null; } pmL.stale = false; pmL.people = null; pmL.lockP = null; if (pmL.pillP) pmL.pillP.style.display = 'none'; pmL.gone = null; pmL.paint = 0; pmL.resplit = false; pmL.bgSel = false; pmL.pSel = false; if (pmL.picks.length) pmSelectSet([]); pmL.ref = null; state.portrait.solo = false; pmBgFrame(); }
     // 目前可見的原圖縮圖；換照片或改裁切／檢視時，位置歸零
     function pmCheckSource() {
       if (!pmMoved() || pmL.full || state.mode === 'camera') { pmL.sig = null; return; }
@@ -12531,50 +12556,21 @@
     }
     // k=縮放倍率，dx/dy=畫面比例位移
     function pmMove(k, dx, dy) {
-      if (!pmLockCam()) { // 編輯畫面：移動選到的東西
-        if (!pmL.fill && !pmL.full) { if (!pmL.job) pmInpaint(); return; }
-        if (!pmL.pushed) { pushUndoSnapshot(); pmL.pushed = true; }
-        if (pmL.picks.length) pmShift(pmL.picks, k, dx, dy);
-        if (pmL.bgSel) pmShiftBg(k, dx, dy);
-        return;
-      }
-      if (pmL.people && state.portrait.target === 'person') {
-        if (!pmL.pushed) { pushUndoSnapshot(); pmL.pushed = true; }
-        const c = v => Math.max(-1, Math.min(1, v));
-        (pmL.sel ? [pmL.sel] : pmL.people).forEach(o => { const ns = Math.max(0.2, Math.min(4, o.L[0] * k)), r = ns / o.L[0]; o.L = [ns, c(o.L[1] * r + dx), c(o.L[2] * r + dy)]; });
-        return;
-      }
-      if (pmLockCam() && state.portrait.target === 'bg' && pmL.lock.paint.view) { // 在完整原圖上移動取景
-        const P0 = pmL.lock.paint, v = P0.view, o = P0.over || [0, 0], r = state.frameMode === 'none' ? state.devRot || 0 : 0;
-        const [lx, ly] = r === 90 ? [dy, -dx] : r === -90 || r === 270 ? [-dy, dx] : r ? [-dx, -dy] : [dx, dy], c = n => Math.max(-1, Math.min(1, n));
-        v.s = Math.max(1, Math.min(4, v.s * k));
-        if (o[0] > 0.001) v.x = c(v.x + 2 * lx / o[0]); if (o[1] > 0.001) v.y = c(v.y + 2 * ly / o[1]);
-        pmL.lock.key = ''; return;
-      }
-      if (state.portrait.target === 'bg' && pmL.bgPaint && pmL.full && pmL.fill) {
-        const { paint, rect } = pmL.bgPaint, v = paint.view, o = paint.over, c = n => Math.max(-1, Math.min(1, n));
-        v.s = Math.max(1, Math.min(4, v.s * k)); if (o[0] > 0.001) v.x = c(v.x + 2 * dx / o[0]); if (o[1] > 0.001) v.y = c(v.y + 2 * dy / o[1]);
-        paint(pmL.full.getContext('2d'), ...rect); pmFillUpload(pmL.full, getActiveSourceDimensions(), true); return;
-      }
-      const names = [state.portrait.target], next = { bg: pmL.bg, person: pmL.person };
-      const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
-      names.forEach(n => {
-        const [s, x, y] = pmL[n], isBg = n === 'bg', ns = clamp(s * k, isBg ? 1 : 0.3, 4), r = ns / s;
-        const lim = isBg ? (ns - 1) / 2 : 0.9;
-        next[n] = [ns, clamp(x * r + dx, -lim, lim), clamp(y * r + dy, -lim, lim)];
-      });
-      if (names.every(n => next[n].every((v, i) => v === pmL[n][i]))) return;
-      const identity = pmL.fill || [next.bg, next.person].every(t => t[0] === 1 && !t[1] && !t[2]); // 背景補好後不限制
-      if (!identity) {
-        if (!pmL.pushed || !pmL.hole) pmReadMask();
-        const c = pmHoleCheck(next.bg, next.person);
-        if (c.bad > c.all * 0.002 + 2 && c.bad > pmHoleCheck(pmL.bg, pmL.person).bad) {
-          if (!pmL.warned && typeof showToast === 'function') showToast('會露出未知背景，暫無此功能');
-          pmL.warned = true; return;
-        }
-      }
+      const cam = pmLockCam();
+      if (!cam && !pmL.fill && !pmL.full) { if (!pmL.job) pmInpaint(); return; }
       if (!pmL.pushed) { pushUndoSnapshot(); pmL.pushed = true; }
-      pmL.bg = next.bg; pmL.person = next.person;
+      if (pmL.bgSel) {
+        const P0 = cam && pmL.lock && pmL.lock.paint;
+        if (P0 && P0.view) { // 鎖定背景：在完整原圖上移動取景
+          const v = P0.view, o = P0.over || [0, 0], r = state.frameMode === 'none' ? state.devRot || 0 : 0;
+          const [lx, ly] = r === 90 ? [dy, -dx] : r === -90 || r === 270 ? [-dy, dx] : r ? [-dx, -dy] : [dx, dy], c = a => Math.max(-1, Math.min(1, a));
+          v.s = Math.max(1, Math.min(4, v.s * k));
+          if (o[0] > 0.001) v.x = c(v.x + 2 * lx / o[0]); if (o[1] > 0.001) v.y = c(v.y + 2 * ly / o[1]);
+          pmL.lock.key = '';
+        } else pmShiftBg(k, dx, dy);
+      }
+      if (pmL.pSel) { if (pmL.people) pmShift(pmL.people, k, dx, dy); else { const o = { L: pmL.person }; pmShift([o], k, dx, dy); pmL.person = o.L; } }
+      else if (pmL.picks.length) pmShift(pmL.picks, k, dx, dy);
     }
     function pmZoom(z) { // 回傳 true 表示手勢已用在圖層上
       if (!pmLayerOn()) return false;
@@ -12586,7 +12582,7 @@
 
     function pmSave() {
       const P = state.portrait;
-      if (P.mode && !(pmL.picks.length && P.target === 'person')) { P.slots[P.target] = pmWorking(); }
+      if (P.mode && state.isEditingCompletedStrip) { P.slots[P.target] = pmWorking(); }
       savedStore.portrait = { slots: P.slots, blur: P.blur };
       persistSavedStore();
     }
@@ -12676,7 +12672,7 @@
       });
       $('portraitTargetBar').classList.toggle('hidden', !P.mode);
       $('portraitBlurRow').classList.toggle('hidden', !P.mode);
-      document.querySelectorAll('[data-ptarget]').forEach(b => b.classList.toggle('pm-on', b.dataset.ptarget === P.target));
+      document.querySelectorAll('[data-ptarget]').forEach(b => b.classList.toggle('pm-on', state.isEditingCompletedStrip ? b.dataset.ptarget === P.target : b.dataset.ptarget === 'bg' ? pmL.bgSel : Boolean(pmL.picks.length || pmL.pSel)));
       document.querySelectorAll('[data-ptarget]').forEach(b => { b.textContent = b.dataset.ptarget === 'bg' ? '背景' : '人像'; });
       const retake = document.getElementById('pmRetakeBtn'); if (retake) retake.textContent = P.target === 'bg' ? '重拍背景' : pmL.sel ? '重拍人像' : '加拍人像';
       if (retake) retake.style.display = !state.isEditingCompletedStrip && (state.mode === 'image' || state.mode === 'review') ? '' : 'none';
@@ -12726,9 +12722,9 @@
       $('pmResetBtn').addEventListener('click', () => {
         if (!pmMoved() && !pmL.bgPaint) return;
         pushUndoSnapshot();
-        const any = pmL.picks.length || pmL.bgSel;
+        const any = pmL.picks.length || pmL.bgSel || pmL.pSel;
         if (!any || pmL.bgSel) { pmL.bg = [1,0,0]; if (pmL.bgPaint && pmL.full) { Object.assign(pmL.bgPaint.paint.view, { x: 0, y: 0, s: 1 }); pmShiftBg(1, 0, 0); } }
-        if (!any) pmL.person = [1,0,0];
+        if (!any || pmL.pSel) pmL.person = [1,0,0];
         (pmL.people || []).forEach(o => { if (!any || pmL.picks.includes(o)) o.L = [1,0,0]; });
       });
       $('portraitStatus').addEventListener('click', () => { if (seg.failed) segLoad(); });
@@ -12837,6 +12833,7 @@
     function pmActive() {
       const P = state.portrait;
       if (!P.mode || state.comparing || state.isEditingCompletedStrip) return false;
+      if (seg.person) return true;
       const other = P.slots[P.target === 'bg' ? 'person' : 'bg'];
       if (rf.mode || pmMoved() || (pmL.fill && pmL.fill.custom) || pmL.full || (seg.person && (state.shadowGlobalMode === 'all_auto' || [state.portrait.slots && state.portrait.slots.bg, state.portrait.slots && state.portrait.slots.person, pmWorking()].some(x => x && x.sliders && (x.sliders.shadowLiftAuto || (x.sliders.shadowLift !== undefined && x.sliders.shadowLift !== 50))))) || performance.now() - pmFlashAt < 1000) return true; // 兩側都是原圖時也要能閃
       return !(state.preset.id === 'original_none' && other.presetId === 'original_none' && P.blur === 0);
@@ -12889,13 +12886,7 @@
       pmSize(G.A, lw, lh); pmSize(G.B, lw, lh); pmSize(G.C, qw, qh); pmSize(G.D, qw, qh); pmSize(G.E, qw, qh); pmSize(G.F, qw, qh);
       const live = state.preset, liveBrush = state.brush, main = { tex: glassTex, size: lastGlassSize, seed: lastGlassSeed }, liveSeed = glassSeed;
       const specs = { person: P.slots.person, bg: P.slots.bg };
-      specs[P.target] = pmWorking();
-      if (pmL.picks.length) { if (P.target === 'person') { const cur = JSON.stringify(specs.person); if (cur !== pmL.selSpec) { pmL.picks.forEach(o => o.spec = JSON.parse(cur)); pmL.selSpec = cur; } specs.person = P.slots.person; } }
-      else if (pmL.people && P.target === 'person') { // 選全部人像時換濾鏡 → 全部套用
-        const cur = JSON.stringify(specs.person);
-        if (pmL.asking) specs.person = JSON.parse(pmL.lastShared);
-        else if (pmL.lastShared && cur !== pmL.lastShared && pmMixed(pmL.lastShared)) pmAsk(specs);
-        else { if (pmL.lastShared && cur !== pmL.lastShared) pmL.people.forEach(o => o.spec = null); pmL.lastShared = cur; } }
+      if (state.isEditingCompletedStrip) specs[P.target] = pmWorking(); else { pmSpecTick(); specs.bg = P.slots.bg; specs.person = P.slots.person; }
       const keys = pmL.keys || (pmL.keys = {});
       const id = [1, 0, 0], Lb = rf.mode ? id : [...pmL.bg], Lf = rf.mode ? id : [...pmL.person];
       const bgTex = rf.mode ? null : pmFillTex();
